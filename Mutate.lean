@@ -151,6 +151,23 @@ def topo (g : List (String × String × List String)) (ns : List String) : List 
         out := out ++ [e.1]
   return out
 
+def below (g : List (String × String × List String)) (k : String) : List String := Id.run do
+  let mut r := [k]
+  for _ in [0:g.length + 1] do
+    for e in g do
+      if r.contains e.1 then
+        for i in e.2.2 do
+          if !r.contains i then r := i :: r
+  return r
+
+-- killer by killer, shortest path first: a mutant dies at its cheapest killer before the
+-- modules only a more expensive one needs are rebuilt
+def killerOrd (g : List (String × String × List String)) (t : String) (inSet ks : List String) :
+    List String :=
+  let ps := ks.map fun k => (topo g (inSet.filter (below g k).contains)).filter (· != t)
+  let ps := (ps.toArray.qsort (·.length < ·.length)).toList
+  ps.foldl (fun a p => a ++ p.filter (!a.contains ·)) [t]
+
 def splitPats (s : String) : List String := (s.splitOn ",").filter (· != "")
 
 def hasSub (pat nm : String) : Bool := pat != "" && (nm.splitOn pat).length > 1
@@ -165,6 +182,7 @@ structure Opts where
   seed : Nat := 0
   shardI : Nat := 0
   shardN : Nat := 0
+  disk : Bool := false
   files : List String := []
 
 -- "I/N": shard I of N. 0/1 means "everything", i.e. the same as not sharding.
@@ -178,6 +196,7 @@ partial def parseArgs (as : List String) (o : Opts) : Opts :=
   | [] => o
   | a :: t =>
     if a == "-v" || a == "--verbose" then parseArgs t { o with verbose := true }
+    else if a == "--disk" then parseArgs t { o with disk := true }
     else if a.startsWith "--include-def=" then parseArgs t { o with incl := o.incl ++ splitPats (a.drop 14).toString }
     else if a.startsWith "--exclude-def=" then parseArgs t { o with excl := o.excl ++ splitPats (a.drop 14).toString }
     else if a == "--include-def" then
@@ -284,7 +303,7 @@ def noSites : IO Unit :=
 -- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
 def drive (verbose : Bool) (tag : String) (sites : Array Site)
     (judge : Site → IO (Option String)) : IO Unit := do
-  let mut k := 0; let mut sv := 0; let mut sb := 0
+  let mut k := 0; let mut sv := 0; let mut sb := 0; let mut cr := 0
   let mut i := 0
   let tStart ← IO.monoMsNow
   let n := sites.size
@@ -293,7 +312,9 @@ def drive (verbose : Bool) (tag : String) (sites : Array Site)
     i := i + 1
     match ← judge s with
     | some verdict =>
-      if verdict.startsWith "killed" then k := k+1 else sb := sb+1
+      if verdict.startsWith "killed" then k := k+1
+      else if verdict.startsWith "stillborn" then sb := sb+1
+      else cr := cr+1
       if verbose then IO.println s!"[{i}/{n}] {nm}  {r}  {verdict}"
       else IO.println s!"  {nm}  {r}  {verdict}"
     | none =>
@@ -306,8 +327,67 @@ def drive (verbose : Bool) (tag : String) (sites : Array Site)
       let eta := if i == 0 then 0 else (el / i) * (n - i)
       IO.println s!"  -- {i}/{n} ({(100*i)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{eta/60000}m"
       (← IO.getStdout).flush
-  IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{tag}"
+  let crashed := if cr > 0 then s!"  crashed={cr}" else ""
+  IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}"
   (← IO.getStdout).flush
+
+def lakeBuild (m : String) : IO (UInt32 × String) := do
+  let r ← IO.Process.output { cmd := "lake", args := #["build", m] }
+  return (r.exitCode, r.stdout ++ r.stderr)
+
+-- position of the first `error: <file>:<line>:<col>: ...` in a lake log
+def errPos (log : String) : Option Position :=
+  (log.splitOn "\n").findSome? fun l =>
+    if !l.startsWith "error: " then none
+    else match (l.drop 7).toString.splitOn ":" with
+      | _ :: a :: b :: _ :: _ =>
+        match a.toNat?, b.toNat? with
+        | some x, some y => some ⟨x, y⟩
+        | _, _ => none
+      | _ => none
+
+-- one `lake build` per module in import order, stopping at the first failure: lake has no job
+-- limit, and a parallel rebuild of a large reverse-import closure can exhaust memory
+def buildAll (ord : List String) : IO (Option (String × String)) := do
+  for m in ord do
+    let (c, log) ← lakeBuild m
+    if c != 0 then return some (m, log)
+  return none
+
+-- every module on the path elaborates against its own imports, unlike the spliced in-process mode
+unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
+  let path := modPath t
+  let orig ← IO.FS.readFile path
+  let t0 ← IO.monoMsNow
+  if let some (m, log) ← buildAll ord then
+    IO.eprintln log
+    throw <| IO.userError s!"refusing to run: the baseline does not build ({m})"
+  let baseMs := (← IO.monoMsNow) - t0
+  let ic := Parser.mkInputContext orig path
+  let (hdr, mpst, ms) ← Parser.parseHeader ic
+  let (env, ms) ← processHeader hdr {} ms ic
+  if ms.hasErrors then
+    for m in ms.toList do IO.eprintln (← m.toString)
+    throw <| IO.userError "header import failed"
+  let pm : ParserModuleContext := { env := env, options := {} }
+  let (sites, tag) := pick o (siteList o orig (parseAll ic pm mpst ms #[]) orig.rawEndPos)
+  if sites.isEmpty then noSites
+  if o.verbose then
+    IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
+    IO.println s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
+    (← IO.getStdout).flush
+  try
+    drive o.verbose tag sites fun (nm, _, p, q, r) => do
+      let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
+      IO.FS.writeFile path msrc
+      let some (m, log) ← buildAll ord | return none
+      let some ps := errPos log | return some s!"crashed  {m}"
+      if m != t then return some s!"killed  {m}:{ps.line}"
+      let ic2 := Parser.mkInputContext msrc path
+      return some (whoAt nm (parseAll ic2 pm mpst {} #[]) (ic2.fileMap.ofPosition ps))
+  finally
+    IO.FS.writeFile path orig
+    discard <| buildAll ord
 
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
@@ -316,7 +396,7 @@ unsafe def main (args : List String) : IO Unit := do
   let files := o.files
   if files.isEmpty then
     throw <| IO.userError
-      "usage: Mutate.lean [-v] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
+      "usage: Mutate.lean [-v] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
   -- Validate only the files named on the command line
   if o.shardN > 0 && o.shardI >= o.shardN then
     throw <| IO.userError s!"bad --shard {o.shardI}/{o.shardN}: shard index must be < shard count"
@@ -333,6 +413,9 @@ unsafe def main (args : List String) : IO Unit := do
     (([], []) : List String × List (String × String × List String))
   let inSet := (reachT g t ++ seeds).foldl (fun a m => if a.contains m then a else a ++ [m]) []
   let ord := t :: (topo g inSet).filter (· != t)
+  if o.disk then
+    runDisk o t (killerOrd g t inSet (seeds.drop 1))
+    return
   let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
   let imps := (g.foldl (fun a e => a ++ e.2.2) []).foldl
     (fun a m => if a.contains m || inSet.contains m then a else a ++ [m]) []

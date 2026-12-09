@@ -7,7 +7,7 @@ The tool requires **Lean >=4.28**. It is supposed to always support the latest v
 Run it from the target project's `lake` dir:
 ```
 cd <your-lean-project>
-lake env lean --run /path/to/Mutate.lean/Mutate.lean [-v] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] YourFile.lean
+lake env lean --run /path/to/Mutate.lean/Mutate.lean [-v] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] YourFile.lean [Killer.lean ..]
 ```
 
 Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a summary `killed=.. survived=.. stillborn=..`. A clean run is `survived=0` (modulo provably-equivalent noise).
@@ -25,6 +25,8 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 `--sample N` `--seed S` mutate a deterministic random subset of N sites; the summary then says which sample it was. Off by default.
 
 `--shard I/N` mutate only sites `i % N == I`, so N processes can run disjoint slices in parallel; concatenate their output. Off by default.
+
+`--disk` writes each mutant over the target file and runs `lake build` on every module between the target and the killers, one module per call in import order, stopping at the first failure; the target is restored and rebuilt at the end. Without it, those modules are spliced into one source under the union of their imports, which breaks when a file's notations, `open`s or `private` names leak into another (e.g. an imported `syntax "this"` reserves `this` for every spliced module). A kill outside the target is reported as `<Module>:<line>`; a failed build with no Lean error position is `crashed` (e.g. an OOM-killed `lean`). Slower: every mutant rebuilds the path. Off by default.
 
 ## Use-cases
 The main purpose of the tool is to **get extra feedback to LLMs writing specifications**.
