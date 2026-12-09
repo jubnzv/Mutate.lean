@@ -97,17 +97,18 @@ partial def parseAll (ic : InputContext) (pm : ParserModuleContext)
   let (c, st', ms') := parseCommand ic pm st ms
   if c.isOfKind ``Lean.Parser.Command.eoi then acc else parseAll ic pm st' ms' (acc.push c)
 
-def whoKilled (nm : String) (cmds : Array Syntax) (fm : FileMap) (ml : MessageLog) : String := Id.run do
-  for m in ml.toList do
-    if m.severity == .error then
-      let ep := fm.ofPosition m.pos
-      for c in cmds do
-        if let (some a, some b) := (c.getPos?, c.getTailPos?) then
-          if a ≤ ep && ep ≤ b then
-            let tag := if cName c == nm then "stillborn" else "killed"
-            return tag ++ "  " ++ cName c
-      return "killed  ?"
+def whoAt (nm : String) (cmds : Array Syntax) (ep : String.Pos.Raw) : String := Id.run do
+  for c in cmds do
+    if let (some a, some b) := (c.getPos?, c.getTailPos?) then
+      if a ≤ ep && ep ≤ b then
+        let tag := if cName c == nm then "stillborn" else "killed"
+        return tag ++ "  " ++ cName c
   return "killed  ?"
+
+def whoKilled (nm : String) (cmds : Array Syntax) (fm : FileMap) (ml : MessageLog) : String :=
+  match ml.toList.find? (·.severity == .error) with
+  | some m => whoAt nm cmds (fm.ofPosition m.pos)
+  | none => "killed  ?"
 
 def modOf (p : String) : String :=
   ((p.replace "./" "").replace ".lean" "").replace "/" "."
@@ -247,6 +248,67 @@ def processEarly (ic : Parser.InputContext) (ps : Parser.ModuleParserState)
     { commandState := cs, parserState := ps, cmdPos := ps.pos }
   return st
 
+abbrev Site := String × String × String.Pos.Raw × String.Pos.Raw × String
+
+def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.Raw) :
+    Array Site := Id.run do
+  let mut sites := #[]
+  for c in cmds do
+    if isDef c && !isSpec c && keepDef o (cName c) then
+      if let some cp := c.getPos? then
+        if cp ≤ fEnd then
+          for b in bodies c do
+            for s in collect src b do
+              if keepOp o s.1 then sites := sites.push (cName c, s)
+            for s in bodyVals src b do
+              if keepOp o s.1 then sites := sites.push (cName c, s)
+  return sites
+
+def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
+  let mut sites := sampleSites o.sample o.seed all
+  let sampled := sites.size
+  if o.shardN > 0 then
+    let mut sh := #[]
+    for i in [0:sites.size] do
+      if i % o.shardN == o.shardI then sh := sh.push sites[i]!
+    sites := sh
+  let tag :=
+    (if sampled != all.size then s!" (sample of {all.size}, seed {o.seed})" else "")
+    ++ (if o.shardN > 0 then s!" (shard {o.shardI}/{o.shardN} of {sampled})" else "")
+  return (sites, tag)
+
+def noSites : IO Unit :=
+  throw <| IO.userError "no mutation sites -- did --include-def/--exclude-def/--ops/--no-ops filter everything out?"
+
+-- `judge` returns `none` for a survivor. Every line is flushed so redirected output is live, and
+-- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
+def drive (verbose : Bool) (tag : String) (sites : Array Site)
+    (judge : Site → IO (Option String)) : IO Unit := do
+  let mut k := 0; let mut sv := 0; let mut sb := 0
+  let mut i := 0
+  let tStart ← IO.monoMsNow
+  let n := sites.size
+  for s in sites do
+    let (nm, _, _, _, r) := s
+    i := i + 1
+    match ← judge s with
+    | some verdict =>
+      if verdict.startsWith "killed" then k := k+1 else sb := sb+1
+      if verbose then IO.println s!"[{i}/{n}] {nm}  {r}  {verdict}"
+      else IO.println s!"  {nm}  {r}  {verdict}"
+    | none =>
+      sv := sv+1
+      if verbose then IO.println s!"[{i}/{n}] {nm}  -> {r}  survived"
+      else IO.println s!"  {nm}  -> {r}  survived"
+    (← IO.getStdout).flush
+    if verbose && (i % 25 == 0 || i == n) then
+      let el := (← IO.monoMsNow) - tStart
+      let eta := if i == 0 then 0 else (el / i) * (n - i)
+      IO.println s!"  -- {i}/{n} ({(100*i)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{eta/60000}m"
+      (← IO.getStdout).flush
+  IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{tag}"
+  (← IO.getStdout).flush
+
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
   let o := parseArgs args {}
@@ -286,31 +348,9 @@ unsafe def main (args : List String) : IO Unit := do
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
   let pm : ParserModuleContext := { env := env, options := {} }
-  let cmds := parseAll ic pm mpst ms #[]
-  let mut sites := #[]
-  for c in cmds do
-    if isDef c && !isSpec c && keepDef o (cName c) then
-      if let some cp := c.getPos? then
-        if cp ≤ fEnd then
-          for b in bodies c do
-            for s in collect src b do
-              if keepOp o s.1 then sites := sites.push (cName c, s)
-            for s in bodyVals src b do
-              if keepOp o s.1 then sites := sites.push (cName c, s)
-  let total := sites.size
-  sites := sampleSites o.sample o.seed sites
-  let sampled := sites.size
-  if o.shardN > 0 then
-    let mut sh := #[]
-    for i in [0:sites.size] do
-      if i % o.shardN == o.shardI then sh := sh.push sites[i]!
-    sites := sh
-  let tag :=
-    (if sampled != total then s!" (sample of {total}, seed {o.seed})" else "")
-    ++ (if o.shardN > 0 then s!" (shard {o.shardI}/{o.shardN} of {sampled})" else "")
+  let (sites, tag) := pick o (siteList o src (parseAll ic pm mpst ms #[]) fEnd)
   if verbose then IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
-  if sites.isEmpty then
-    throw <| IO.userError "no mutation sites -- did --include-def/--exclude-def/--ops/--no-ops filter everything out?"
+  if sites.isEmpty then noSites
   -- Baseline check: refuse to run when the unmutated source does not elaborate.
   (← IO.getStdout).flush
   let t0 ← IO.monoMsNow
@@ -324,34 +364,10 @@ unsafe def main (args : List String) : IO Unit := do
   if verbose then
     IO.println s!"baseline elaborates in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
     (← IO.getStdout).flush
-  let mut k := 0; let mut sv := 0; let mut sb := 0
-  let mut i := 0
-  let tStart ← IO.monoMsNow
-  let n := sites.size
-  for (nm, _op, p, q, r) in sites do
-    i := i + 1
+  drive verbose tag sites fun (nm, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
-    let cs := Command.mkState env {} {}
-    let fs ← processEarly ic2 mpst cs
+    let fs ← processEarly ic2 mpst (Command.mkState env {} {})
     let ml := fs.commandState.messages
-    if ml.hasErrors then
-      let verdict := whoKilled nm (parseAll ic2 pm mpst {} #[]) ic2.fileMap ml
-      if verdict.startsWith "killed" then k := k+1 else sb := sb+1
-      if verbose then IO.println s!"[{i}/{n}] {nm}  {r}  {verdict}"
-      else IO.println s!"  {nm}  {r}  {verdict}"
-    else
-      sv := sv+1
-      if verbose then IO.println s!"[{i}/{n}] {nm}  -> {r}  survived"
-      else IO.println s!"  {nm}  -> {r}  survived"
-    -- U1: flush every line so redirected output is live, and report progress
-    -- periodically with a measured ETA. A long run is otherwise indistinguishable
-    -- from a hung one -- the only way to tell used to be `ps` on the CPU time.
-    (← IO.getStdout).flush
-    if verbose && (i % 25 == 0 || i == n) then
-      let el := (← IO.monoMsNow) - tStart
-      let eta := if i == 0 then 0 else (el / i) * (n - i)
-      IO.println s!"  -- {i}/{n} ({(100*i)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{eta/60000}m"
-      (← IO.getStdout).flush
-  IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{tag}"
-  (← IO.getStdout).flush
+    return if ml.hasErrors then some (whoKilled nm (parseAll ic2 pm mpst {} #[]) ic2.fileMap ml)
+      else none
