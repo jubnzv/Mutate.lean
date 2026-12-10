@@ -20,7 +20,7 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 
 `--include-def P,..` / `--exclude-def P,..` mutate only defs whose name contains one of the substrings / skip those that do. Unset by default.
 
-`--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `body`. Unset by default.
+`--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `operands`, `body`. `operands` swaps the sides of `-`, `/`, `%`, `^`, `<<<`, `>>>`: `a % b` becomes `(b) % (a)`. Unset by default.
 
 `--sample N` `--seed S` mutate a deterministic random subset of N sites; the summary then says which sample it was. Off by default.
 

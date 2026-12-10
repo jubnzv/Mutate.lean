@@ -13,9 +13,12 @@ def swaps : List (Name × String × List String) :=
    (`«term_&&&_»,"&&&",["|||","^^^"]),(`«term_|||_»,"|||",["&&&","^^^"]),(`«term_^^^_»,"^^^",["&&&","|||"]),
    (`«term_<<<_»,"<<<",[">>>"]),(`«term_>>>_»,">>>",["<<<"])]
 
+def nonComm : List Name :=
+  [`«term_-_»,`«term_/_»,`«term_%_»,`«term_^_»,`«term_<<<_»,`«term_>>>_»]
+
 -- every mutation site carries an op tag so `--ops`/`--no-ops` can select classes
 def opTags : List String :=
-  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","body"]
+  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body"]
 
 def identSwaps : List (Name × String) :=
   [(`min,"max"),(`max,"min"),(`Nat.min,"Nat.max"),(`Nat.max,"Nat.min"),
@@ -53,6 +56,17 @@ partial def collect (src : String) (s : Syntax) : Array (String × String.Pos.Ra
           let tb := String.Pos.Raw.extract src pb qb
           if ta != tb then  -- f x x, same reason
             acc := acc.push ("args", pa, qb, tb ++ " " ++ ta)
+  -- parens: `x - y - z` is `(x - y) - z`, a bare swap would print `z - x - y`
+  if nonComm.contains s.getKind && s.getArgs.size > 2 then
+    let a := s.getArg 0; let o := s.getArg 1; let b := s.getArg 2
+    if let (some pa, some qa, some po, some qo, some pb, some qb) :=
+        (a.getPos?, a.getTailPos?, o.getPos?, o.getTailPos?, b.getPos?, b.getTailPos?) then
+      let w (x : Syntax) (p q : String.Pos.Raw) :=
+        let t := String.Pos.Raw.extract src p q
+        if x.isOfKind ``Lean.Parser.Term.paren then t else "(" ++ t ++ ")"
+      if w a pa qa != w b pb qb then
+        acc := acc.push ("operands", pa, qb,
+          w b pb qb ++ " " ++ String.Pos.Raw.extract src po qo ++ " " ++ w a pa qa)
   return acc
 
 def isDef (c : Syntax) : Bool :=
