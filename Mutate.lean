@@ -23,7 +23,8 @@ def opTags : List String :=
 def identSwaps : List (Name × String) :=
   [(`min,"max"),(`max,"min"),(`Nat.min,"Nat.max"),(`Nat.max,"Nat.min"),
    (`true,"false"),(`false,"true"),
-   (`sub?,"add?"),(`mod?,"div?")]
+   (`sub?,"add?"),(`mod?,"div?"),
+   (`Nat.ble,"Nat.blt"),(`Nat.blt,"Nat.ble")]
 
 partial def collect (src : String) (s : Syntax) : Array (String × String.Pos.Raw × String.Pos.Raw × String) := Id.run do
   let mut acc := #[]
