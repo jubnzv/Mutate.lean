@@ -169,11 +169,6 @@ def whoAt (nm : String) (cmds : Array Syntax) (ep : String.Pos.Raw) : String := 
         return tag ++ "  " ++ cName c
   return "killed  ?"
 
-def whoKilled (nm : String) (cmds : Array Syntax) (fm : FileMap) (ml : MessageLog) : String :=
-  match ml.toList.find? (·.severity == .error) with
-  | some m => whoAt nm cmds (fm.ofPosition m.pos)
-  | none => "killed  ?"
-
 def modOf (p : String) : String :=
   ((p.replace "./" "").replace ".lean" "").replace "/" "."
 
@@ -325,11 +320,16 @@ partial def processUntilError : Frontend.FrontendM Unit := do
   if (← get).commandState.messages.hasErrors then return
   processUntilError
 
-def processEarly (ic : Parser.InputContext) (ps : Parser.ModuleParserState)
-    (cs : Command.State) : IO Frontend.State := do
-  let (_, st) ← (processUntilError.run { inputCtx := ic }).run
-    { commandState := cs, parserState := ps, cmdPos := ps.pos }
-  return st
+def runFrom (ic : Parser.InputContext) (st : Frontend.State) : IO Frontend.State := do
+  let (_, s) ← (processUntilError.run { inputCtx := ic }).run st
+  return s
+
+-- the state before every command, then the final one: a mutant forks from the state before its
+-- own command, the prefix it shares with the baseline is never elaborated twice
+partial def trail (ic : Parser.InputContext) (st : Frontend.State) (acc : Array Frontend.State) :
+    IO (Array Frontend.State) := do
+  let (done, s) ← (Frontend.processCommand.run { inputCtx := ic }).run st
+  if done then return (acc.push st).push s else trail ic s (acc.push st)
 
 abbrev Site := String × String × String.Pos.Raw × String.Pos.Raw × String
 
@@ -498,23 +498,27 @@ unsafe def main (args : List String) : IO Unit := do
   let (sites, tag) := pick o (siteList o src (parseAll ic pm mpst ms #[]) fEnd)
   if verbose then IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
   if sites.isEmpty then noSites
-  -- Baseline check: refuse to run when the unmutated source does not elaborate.
   (← IO.getStdout).flush
   let t0 ← IO.monoMsNow
-  let baseFs ← IO.processCommands ic mpst (Command.mkState env {} {})
+  -- info trees and linters cost time and cannot kill a mutant
+  let cs := { Command.mkState env {} (({} : Options).setBool `linter.all false) with
+    infoState.enabled := false }
+  let sn ← trail ic { commandState := cs, parserState := mpst, cmdPos := mpst.pos } #[]
   let baseMs := (← IO.monoMsNow) - t0
-  if baseFs.commandState.messages.hasErrors then
+  let some fin := sn.back? | throw <| IO.userError "empty baseline"
+  if fin.commandState.messages.hasErrors then
     IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
-    for m in baseFs.commandState.messages.toList do
+    for m in fin.commandState.messages.toList do
       if m.severity == .error then IO.eprintln (← m.toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
   if verbose then
-    IO.println s!"baseline elaborates in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
+    IO.println s!"baseline elaborates in {baseMs}ms\n"
     (← IO.getStdout).flush
-  drive verbose tag sites fun (nm, _, p, q, r) => do
+  drive verbose tag sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
-    let ic2 := Parser.mkInputContext msrc name
-    let fs ← processEarly ic2 mpst (Command.mkState env {} {})
-    let ml := fs.commandState.messages
-    return if ml.hasErrors then some (whoKilled nm (parseAll ic2 pm mpst {} #[]) ic2.fileMap ml)
-      else none
+    let i := (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
+    let some st := sn[i]? | return some "crashed  ?"
+    let fs ← runFrom (Parser.mkInputContext msrc name) st
+    if !fs.commandState.messages.hasErrors then return none
+    let tag := if fs.commands.size == i + 1 then "stillborn" else "killed"
+    return some (tag ++ "  " ++ (fs.commands.back?.map cName).getD "?")
