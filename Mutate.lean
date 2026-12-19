@@ -14,11 +14,38 @@ def swaps : List (Name × String × List String) :=
    (`«term_<<<_»,"<<<",[">>>"]),(`«term_>>>_»,">>>",["<<<"])]
 
 def nonComm : List Name :=
-  [`«term_-_»,`«term_/_»,`«term_%_»,`«term_^_»,`«term_<<<_»,`«term_>>>_»]
+  [`«term_-_»,`«term_/_»,`«term_%_»,`«term_^_»,`«term_<<<_»,`«term_>>>_»,`«term_++_»,`«term_∘_»]
+
+-- homogeneous only: deleting an operand of `<`/`=` changes the type, every mutant stillborn
+def odlK : List Name :=
+  [`«term_+_»,`«term_-_»,`«term_*_»,`«term_/_»,`«term_%_»,`«term_^_»,`«term_++_»,
+   `«term_&&&_»,`«term_|||_»,`«term_^^^_»,`«term_<<<_»,`«term_>>>_»,
+   `«term_∧_»,`«term_∨_»,`«term_&&_»,`«term_||_»]
+
+def unK : List Name := [`«term!_»,`«term¬_»,`«term-_»]
 
 -- every mutation site carries an op tag so `--ops`/`--no-ops` can select classes
 def opTags : List String :=
-  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body"]
+  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body","odl","mnr","cbr","cbe","unary"]
+
+def ext (src : String) (x : Syntax) : Option String :=
+  match x.getPos?, x.getTailPos? with
+  | some p, some q => some (String.Pos.Raw.extract src p q)
+  | _, _ => none
+
+-- parens: a spliced `match`/`fun` would swallow the arms or args that follow it
+def wrap (src : String) (x : Syntax) : Option String :=
+  (ext src x).map fun t => if x.isOfKind ``Lean.Parser.Term.paren then t else "(" ++ t ++ ")"
+
+-- lowercase head: `xs.take n` has receiver `xs`, `List.take n xs` is a namespace call
+def recv (src : String) (f : Syntax) : Option String :=
+  if f.isOfKind ``Lean.Parser.Term.proj then wrap src (f.getArg 0)
+  else match f.isIdent, f.getId.components with
+    | true, h :: _ :: _ =>
+      if h.toString.front.isLower then
+        (ext src f).map fun t => String.intercalate "." (t.splitOn ".").dropLast
+      else none
+    | _, _ => none
 
 def identSwaps : List (Name × String) :=
   [(`min,"max"),(`max,"min"),(`Nat.min,"Nat.max"),(`Nat.max,"Nat.min"),
@@ -60,14 +87,36 @@ partial def collect (src : String) (s : Syntax) : Array (String × String.Pos.Ra
   -- parens: `x - y - z` is `(x - y) - z`, a bare swap would print `z - x - y`
   if nonComm.contains s.getKind && s.getArgs.size > 2 then
     let a := s.getArg 0; let o := s.getArg 1; let b := s.getArg 2
-    if let (some pa, some qa, some po, some qo, some pb, some qb) :=
-        (a.getPos?, a.getTailPos?, o.getPos?, o.getTailPos?, b.getPos?, b.getTailPos?) then
-      let w (x : Syntax) (p q : String.Pos.Raw) :=
-        let t := String.Pos.Raw.extract src p q
-        if x.isOfKind ``Lean.Parser.Term.paren then t else "(" ++ t ++ ")"
-      if w a pa qa != w b pb qb then
-        acc := acc.push ("operands", pa, qb,
-          w b pb qb ++ " " ++ String.Pos.Raw.extract src po qo ++ " " ++ w a pa qa)
+    if let (some pa, some qb, some t, some wa, some wb) :=
+        (a.getPos?, b.getTailPos?, ext src o, wrap src a, wrap src b) then
+      if wa != wb then
+        acc := acc.push ("operands", pa, qb, wb ++ " " ++ t ++ " " ++ wa)
+  let k := s.getKind
+  let n := s.getArgs.size
+  if let (some p, some q) := (s.getPos?, s.getTailPos?) then
+    if odlK.contains k && n > 2 then
+      if let (some a, some b) := (wrap src (s.getArg 0), wrap src (s.getArg 2)) then
+        acc := acc.push ("odl", p, q, a)
+        if a != b then acc := acc.push ("odl", p, q, b)
+    if unK.contains k && n == 2 then
+      if let some a := wrap src (s.getArg 1) then acc := acc.push ("unary", p, q, a)
+    -- `if c then x else x`: both extractions are equivalent mutants, i.e. guaranteed survivors
+    if (k == `termIfThenElse || k == `termDepIfThenElse) && n > 5 then
+      if let (some a, some b) := (wrap src (s.getArg (n - 3)), wrap src (s.getArg (n - 1))) then
+        if a != b then acc := acc.push ("cbe", p, q, a) |>.push ("cbe", p, q, b)
+    if s.isOfKind ``Lean.Parser.Term.app then
+      if let some r := recv src (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
+    if s.isOfKind ``Lean.Parser.Term.pipeProj then
+      if let some r := wrap src (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
+  -- next arm only: all-pairs is quadratic, a 139-arm decoder alone yields 19k mutants
+  if s.isOfKind ``Lean.Parser.Term.matchAlts then
+    let rs := (s.getArg 0).getArgs.map (·.getArg 3)
+    if rs.size > 1 then
+      for i in [0:rs.size] do
+        let a := rs[i]!; let b := rs[(i + 1) % rs.size]!
+        if let (some p, some q, some ta, some tb, some wb) :=
+            (a.getPos?, a.getTailPos?, ext src a, ext src b, wrap src b) then
+          if ta != tb then acc := acc.push ("cbr", p, q, wb)
   return acc
 
 def isDef (c : Syntax) : Bool :=

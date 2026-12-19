@@ -20,7 +20,7 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 
 `--include-def P,..` / `--exclude-def P,..` mutate only defs whose name contains one of the substrings / skip those that do. Unset by default.
 
-`--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `operands`, `body`. `operands` swaps the sides of `-`, `/`, `%`, `^`, `<<<`, `>>>`: `a % b` becomes `(b) % (a)`. Unset by default.
+`--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `operands`, `body`, `odl`, `mnr`, `cbr`, `cbe`, `unary`. Unset by default.
 
 `--sample N` `--seed S` mutate a deterministic random subset of N sites; the summary then says which sample it was. Off by default.
 
@@ -38,3 +38,6 @@ This tool gives the model cheap, fast feedback, so the generated code is more co
 It works great with small isolated spec files describing math algorithms.
 
 For good-quality hand-written specs, the tool generates mostly noise, while it is still capable of highlighting some specification gaps or dead code; here is [an example finding](https://github.com/Verified-zkEVM/CompPoly/issues/248).
+
+## Acknowledgments
+* [MutDafny](https://github.com/MutDafny/mutdafny) -- ported their `odl`, `mnr`, `cbr`, `cbe`, `unary` mutations and the `++`/`∘` swap in `operands`
