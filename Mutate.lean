@@ -363,34 +363,47 @@ def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
 def noSites : IO Unit :=
   throw <| IO.userError "no mutation sites -- did --include-def/--exclude-def/--ops/--no-ops filter everything out?"
 
--- `judge` returns `none` for a survivor. Every line is flushed so redirected output is live, and
--- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
-def drive (verbose : Bool) (tag : String) (sites : Array Site)
+def jobs : Nat := 4
+
+-- `judge` returns `none` for a survivor. `w` workers pull sites off a shared counter, so lines
+-- come out as mutants finish and `[i/n]` is the site, not the arrival order. Every line is
+-- flushed so redirected output is live, and verbose mode prints a measured ETA: a long run is
+-- otherwise indistinguishable from a hung one.
+def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
     (judge : Site → IO (Option String)) : IO Unit := do
-  let mut k := 0; let mut sv := 0; let mut sb := 0; let mut cr := 0
-  let mut i := 0
-  let tStart ← IO.monoMsNow
   let n := sites.size
-  for s in sites do
-    let (nm, _, _, _, r) := s
-    i := i + 1
-    match ← judge s with
-    | some verdict =>
-      if verdict.startsWith "killed" then k := k+1
-      else if verdict.startsWith "stillborn" then sb := sb+1
-      else cr := cr+1
-      if verbose then IO.println s!"[{i}/{n}] {nm}  {r}  {verdict}"
-      else IO.println s!"  {nm}  {r}  {verdict}"
-    | none =>
-      sv := sv+1
-      if verbose then IO.println s!"[{i}/{n}] {nm}  -> {r}  survived"
-      else IO.println s!"  {nm}  -> {r}  survived"
-    (← IO.getStdout).flush
-    if verbose && (i % 25 == 0 || i == n) then
-      let el := (← IO.monoMsNow) - tStart
-      let eta := if i == 0 then 0 else (el / i) * (n - i)
-      IO.println s!"  -- {i}/{n} ({(100*i)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{eta/60000}m"
+  let next ← IO.mkRef 0
+  let tal ← IO.mkRef (0, 0, 0, 0)
+  let tStart ← IO.monoMsNow
+  let work : IO Unit := do
+    repeat
+      let i ← next.modifyGet fun k => (k, k + 1)
+      let some s := sites[i]? | break
+      let (nm, _, _, _, r) := s
+      let v ← judge s
+      let (k, sv, sb, cr) ← tal.modifyGet fun (k, sv, sb, cr) =>
+        let t := match v with
+          | none => (k, sv + 1, sb, cr)
+          | some v =>
+            if v.startsWith "killed" then (k + 1, sv, sb, cr)
+            else if v.startsWith "stillborn" then (k, sv, sb + 1, cr)
+            else (k, sv, sb, cr + 1)
+        (t, t)
+      let d := k + sv + sb + cr
+      let line := match v with
+        | some v => s!"{nm}  {r}  {v}"
+        | none => s!"{nm}  -> {r}  survived"
+      let mut out := if verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
+      if verbose && (d % 25 == 0 || d == n) then
+        let el := (← IO.monoMsNow) - tStart
+        out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
+      IO.print out
       (← IO.getStdout).flush
+  if w ≤ 1 then work
+  else
+    let ts ← (List.range w).mapM fun _ => IO.asTask (prio := .dedicated) work
+    for t in ts do IO.ofExcept (← IO.wait t)
+  let (k, sv, sb, cr) ← tal.get
   let crashed := if cr > 0 then s!"  crashed={cr}" else ""
   IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}"
   (← IO.getStdout).flush
@@ -441,7 +454,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     IO.println s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
     (← IO.getStdout).flush
   try
-    drive o.verbose tag sites fun (nm, _, p, q, r) => do
+    drive o.verbose tag 1 sites fun (nm, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       IO.FS.writeFile path msrc
       let some (m, log) ← buildAll ord | return none
@@ -514,7 +527,7 @@ unsafe def main (args : List String) : IO Unit := do
   if verbose then
     IO.println s!"baseline elaborates in {baseMs}ms\n"
     (← IO.getStdout).flush
-  drive verbose tag sites fun (_, _, p, q, r) => do
+  drive verbose tag jobs sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let i := (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
     let some st := sn[i]? | return some "crashed  ?"

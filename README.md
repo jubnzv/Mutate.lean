@@ -16,7 +16,7 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 - **survived** — everything still compiles with the mutated def => a coverage gap. Add an invariant.
 
 ### Options
-`-v`/`--verbose` shows progress: site count, baseline time + ETA, `[i/N]`, running tally. Off by default.
+`-v`/`--verbose` shows progress: site count, baseline time + ETA, `[i/N]`, running tally. Off by default. Mutants are judged by 4 workers in one process, so lines arrive as mutants finish; `i` is the site, the same in every run.
 
 `--include-def P,..` / `--exclude-def P,..` mutate only defs whose name contains one of the substrings / skip those that do. Unset by default.
 
