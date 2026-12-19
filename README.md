@@ -16,7 +16,7 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 - **survived** — everything still compiles with the mutated def => a coverage gap. Add an invariant.
 
 ### Options
-`-v`/`--verbose` shows progress: site count, baseline time + ETA, `[i/N]`, running tally. Off by default. Mutants are judged by 4 workers in one process, so lines arrive as mutants finish; `i` is the site, the same in every run.
+`-v`/`--verbose` shows progress: site count, baseline time, how many proofs are deferred, `[i/N]`, running tally with a measured ETA. Off by default. Mutants are judged by 4 workers in one process, so lines arrive as mutants finish; `i` is the site, the same in every run.
 
 `--include-def P,..` / `--exclude-def P,..` mutate only defs whose name contains one of the substrings / skip those that do. Unset by default.
 
@@ -34,12 +34,16 @@ The baseline is elaborated once, keeping the state before every command and what
 2. runs the rest with every tactic proof replaced by `sorry` -- this catches stillborn mutants and everything that is not a proof;
 3. runs for real, cheapest first and stopping at the first failure, only the proofs whose statement or baseline proof term reaches the mutated definition.
 
-A proof is deferred in step 2 only if sorrying it in the baseline leaves the same statements behind; a command that reads proof terms (`#print axioms` under `#guard_msgs`) keeps the proofs it names real.
+A proof is deferred in step 2 only if sorrying it in the baseline leaves the same statements behind, no definition mentions it in its value, and nothing it stops defining (a `let rec` inside the proof) is used later. A command that reads proof terms (`#print axioms` under `#guard_msgs`) keeps the proofs it names real.
 
-Step 3 trusts the baseline proof term: a tactic that looks at the mutated definition without leaving it in the term (a failed `first` branch, an unused `simp` lemma with a hypothesis about it) is not re-run.
+A mutant that reaches a coercion instance, a match pattern, a macro or an elaborator makes every later proof run: the elaborator inlines or executes those, so their users keep no trace of them.
+
+Info trees and linters are off unless the source uses `#guard_msgs` or `warningAsError`, the two ways a warning can become a verdict.
+
+Step 3 trusts the baseline proof term. It misses a tactic that looks at the mutated definition without leaving it in the term (`fail_if_success`, a failed `first` branch, an unused `simp` lemma with a hypothesis about it), and a definition that computes through a proof more than one theorem deep.
 
 ## Benchmark
-`./bench.sh <rev> <project-dir> <target.lean> [killer.lean ..]` runs `Mutate.lean` of `<rev>` and of the working tree on the same 40-mutant sample, prints wall time and peak RSS of both, and fails when any mutant changes class.
+`./bench.sh <rev> <project-dir> <target.lean> [killer.lean ..]` runs `Mutate.lean` of `<rev>` and of the working tree on the same 40-mutant sample, prints wall time and peak RSS of both, and fails when any mutant changes class or cannot be accounted for.
 
 ## Use-cases
 The main purpose of the tool is to **get extra feedback to LLMs writing specifications**.

@@ -376,37 +376,61 @@ partial def isProof (c : Syntax) : Bool :=
        (c.getArg 1).isOfKind ``Lean.Parser.Command.example))) &&
     (c.find? (·.isOfKind ``Lean.Parser.Term.byTactic)).isSome
 
--- `own`: the command that added a constant. `rev`: who depends on a constant's meaning -- a
--- theorem only through its statement, its proof is invisible to whoever uses it. `full`:
--- everything local a constant mentions, proof included.
+-- constants the elaborator runs or unfolds instead of referencing: coercion instances are
+-- inlined, match patterns expanded, macros and elaborators executed. Their users keep no trace.
+def elabTime (env : Environment) (ci : ConstantInfo) : Bool :=
+  hasMatchPatternAttribute env ci.name ||
+  (ci.type.getForallBody.getAppFn.constName?.map (·.toString.startsWith "Coe")).getD false ||
+  ci.type.getUsedConstants.any (`Lean).isPrefixOf
+
+-- `own`: the command that added a constant. `full`: everything local a constant mentions, proof
+-- and `implemented_by` target included; `use` is its inverse. `rev`: who depends on a constant's
+-- meaning -- a theorem only through its statement, its proof is invisible to whoever uses it,
+-- except for the theorems in `tv`: a definition mentions them in its value and may compute
+-- through the proof. `et`: see `elabTime`.
 structure Deps where
   own : Std.HashMap Name Nat
   added : Array (Array Name)
   rev : Std.HashMap Name (Array Name)
   full : Std.HashMap Name (Array Name)
+  use : Std.HashMap Name (Array Name)
+  et : Std.HashSet Name
+  tv : Std.HashSet Name
 
 def deps (sn : Array Frontend.State) (env : Environment) : Deps := Id.run do
   let cs := env.constants.map₂.toList
   let mut own : Std.HashMap Name Nat := {}
-  for (n, _) in cs do
+  let mut thm : Std.HashSet Name := {}
+  for (n, ci) in cs do
     let mut lo := 0
     let mut hi := sn.size - 1
     while lo + 1 < hi do
       let m := (lo + hi) / 2
       if (sn[m]?.map (·.commandState.env.constants.map₂.contains n)).getD false then hi := m else lo := m
     own := own.insert n lo
+    if ci matches .thmInfo _ then thm := thm.insert n
   let mut added : Array (Array Name) := Array.replicate (sn.size - 1) #[]
-  let mut rev : Std.HashMap Name (Array Name) := {}
   let mut full : Std.HashMap Name (Array Name) := {}
+  let mut use : Std.HashMap Name (Array Name) := {}
+  let mut et : Std.HashSet Name := {}
+  let mut tv : Std.HashSet Name := {}
   for (n, ci) in cs do
     added := added.modify (own.getD n 0) (·.push n)
-    let f := ci.getUsedConstantsAsSet.toArray.filter own.contains
+    let mut f := ci.getUsedConstantsAsSet.toArray.filter own.contains
+    if let some m := Compiler.getImplementedBy? env n then
+      if own.contains m then f := f.push m
     full := full.insert n f
+    for r in f do
+      use := use.insert r ((use.getD r #[]).push n)
+      if !thm.contains n && thm.contains r then tv := tv.insert r
+    if elabTime env ci then et := et.insert n
+  let mut rev : Std.HashMap Name (Array Name) := {}
+  for (n, ci) in cs do
     let sem := match ci with
-      | .thmInfo v => v.type.getUsedConstants.filter own.contains
-      | _ => f
+      | .thmInfo v => if tv.contains n then full.getD n #[] else v.type.getUsedConstants.filter own.contains
+      | _ => full.getD n #[]
     for r in sem do rev := rev.insert r ((rev.getD r #[]).push n)
-  return { own, added, rev, full }
+  return { own, added, rev, full, use, et, tv }
 
 def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet Name := Id.run do
   let mut seen : Std.HashSet Name := {}
@@ -422,18 +446,29 @@ def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet
   return seen
 
 -- the commands whose proofs can notice a mutant of command i: the statement or the baseline
--- proof term reaches what i defines. `example`s leave no constant behind, so they always count.
+-- proof term reaches what i defines. `example`s leave no constant behind, so they always count,
+-- and so does everything after the first elaboration-time constant the mutant reaches.
 def tests (d : Deps) (i : Nat) : Array Bool :=
   let ks := d.added.getD i #[]
   let s := reach d.rev ks
+  let cut := s.fold (fun c n => if d.et.contains n then min c (d.own.getD n 0) else c) d.added.size
   d.added.mapIdx fun j ns =>
-    j > i && (ks.isEmpty || ns.isEmpty ||
+    j > i && (ks.isEmpty || ns.isEmpty || j > cut ||
       ns.any fun n => s.contains n || (d.full.getD n #[]).any s.contains)
 
--- a proof command is deferred when sorrying it leaves the same statements behind
+def sufs : List Name → List Name
+  | [] => []
+  | c :: t => (c :: t).foldl (· ++ ·) .anonymous :: sufs t
+
+-- a proof command is deferred when sorrying it leaves the same statements behind, no definition
+-- computes through its proof, and whatever it stops defining (a `let rec` in the proof) is neither
+-- mentioned nor named later
 def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Frontend.State)
     (d : Deps) : IO (Array Bool) := do
   let fm := fin.commandState.env.constants.map₂
+  let mut last : Std.HashMap Name Nat := {}
+  for i in [0:fin.commands.size] do
+    for x in idents fin.commands[i]! do last := last.insert x i
   let mut lz := #[]
   for i in [0:sn.size - 1] do
     let mut ok := false
@@ -443,10 +478,12 @@ def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Fronten
         let m := s.commandState.env.constants.map₂
         let ns := d.added.getD i #[]
         ok := !s.commandState.messages.hasErrors && s.parserState.pos == nx.parserState.pos &&
-          (ns.isEmpty || ns.any m.contains) &&
+          (ns.isEmpty || ns.any m.contains) && !ns.any d.tv.contains &&
           ns.all fun n => match m.find? n, fm.find? n with
             | some a, some b => a.type == b.type
-            | _, _ => true
+            | _, _ =>
+              (d.use.getD n #[]).all (d.own.getD · 0 == i) &&
+              (sufs n.components).all (last.getD · 0 ≤ i)
     lz := lz.push ok
   -- a command that reads proof terms (`#print axioms` under `#guard_msgs`) fails once its
   -- theorems are sorried: keep real whatever it names, with everything their proofs use
@@ -646,14 +683,12 @@ unsafe def main (args : List String) : IO Unit := do
   if sites.isEmpty then noSites
   (← IO.getStdout).flush
   let t0 ← IO.monoMsNow
-  -- info trees and linters cost time and cannot kill a mutant; they stay on only for a baseline
-  -- that needs them, i.e. a `#guard_msgs` expecting a linter warning
-  let st0 (fast : Bool) : Frontend.State :=
-    let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
-    { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos }
-  let mut (sn, tm) ← trail ic (st0 true) #[] #[]
-  if (sn.back?.map (·.commandState.messages.hasErrors)).getD true then
-    (sn, tm) ← trail ic (st0 false) #[] #[]
+  -- info trees and linters cost time; they go only when nothing can turn a warning into a
+  -- verdict, i.e. the source neither guards messages nor makes warnings errors
+  let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
+  let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
+  let (sn, tm) ← trail ic
+    { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
   let baseMs := (← IO.monoMsNow) - t0
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
@@ -678,6 +713,8 @@ unsafe def main (args : List String) : IO Unit := do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let i := ix p
+    -- past `#exit`: never elaborated, so nothing can kill it
+    if i + 1 ≥ sn.size then return none
     let some st := sn[i]? | return some "crashed  ?"
     let (fs, sts) ← defer ic2 (lz.setIfInBounds i false) i st #[]
     if fs.commandState.messages.hasErrors then return verdict i fs
