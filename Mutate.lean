@@ -336,13 +336,15 @@ def step (ic : Parser.InputContext) (st : Frontend.State) (z : Bool) : IO (Bool 
 
 -- the state before every command, then the final one, and what each command cost: a mutant forks
 -- from the state before its own command, the prefix it shares with the baseline is never
--- elaborated twice
+-- elaborated twice. Stops at the first error: the frontend keeps messages per command, the final
+-- state alone says nothing about the ones before it.
 partial def trail (ic : Parser.InputContext) (st : Frontend.State) (sn : Array Frontend.State)
     (tm : Array Nat) : IO (Array Frontend.State × Array Nat) := do
   let t ← IO.monoMsNow
   let (done, s) ← step ic st false
   let tm := tm.push ((← IO.monoMsNow) - t)
-  if done then return ((sn.push st).push s, tm) else trail ic s (sn.push st) tm
+  if done || s.commandState.messages.hasErrors then return ((sn.push st).push s, tm)
+  trail ic s (sn.push st) tm
 
 -- from command i to the first error. Commands flagged in `lz` run sorried, and the state before
 -- each of them is kept so its proof can be run for real later, alone.
@@ -644,10 +646,14 @@ unsafe def main (args : List String) : IO Unit := do
   if sites.isEmpty then noSites
   (← IO.getStdout).flush
   let t0 ← IO.monoMsNow
-  -- info trees and linters cost time and cannot kill a mutant
-  let cs := { Command.mkState env {} (({} : Options).setBool `linter.all false) with
-    infoState.enabled := false }
-  let (sn, tm) ← trail ic { commandState := cs, parserState := mpst, cmdPos := mpst.pos } #[] #[]
+  -- info trees and linters cost time and cannot kill a mutant; they stay on only for a baseline
+  -- that needs them, i.e. a `#guard_msgs` expecting a linter warning
+  let st0 (fast : Bool) : Frontend.State :=
+    let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
+    { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos }
+  let mut (sn, tm) ← trail ic (st0 true) #[] #[]
+  if (sn.back?.map (·.commandState.messages.hasErrors)).getD true then
+    (sn, tm) ← trail ic (st0 false) #[] #[]
   let baseMs := (← IO.monoMsNow) - t0
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
