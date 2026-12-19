@@ -11,7 +11,7 @@ lake env lean --run /path/to/Mutate.lean/Mutate.lean [-v] [--disk] [--include-de
 ```
 
 Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a summary `killed=.. survived=.. stillborn=..`. A clean run is `survived=0` (modulo provably-equivalent noise).
-- **killed** — some theorem/`example` now fails to elaborate => that operator is constrained. Good.
+- **killed** — some theorem/`example` now fails to elaborate => that operator is constrained. Good. The name is the cheapest proof that fails, not the first one in the file.
 - **stillborn** — the mutant is ill-typed. Skip.
 - **survived** — everything still compiles with the mutated def => a coverage gap. Add an invariant.
 
@@ -27,6 +27,16 @@ Output: one line per mutant `  <def>  <op>  <verdict>  <killer-theorem>`, then a
 `--shard I/N` mutate only sites `i % N == I`, so N processes can run disjoint slices in parallel; concatenate their output. Off by default.
 
 `--disk` writes each mutant over the target file and runs `lake build` on every module between the target and the killers, one module per call in import order, stopping at the first failure; the target is restored and rebuilt at the end. Without it, those modules are spliced into one source under the union of their imports, which breaks when a file's notations, `open`s or `private` names leak into another (e.g. an imported `syntax "this"` reserves `this` for every spliced module). A kill outside the target is reported as `<Module>:<line>`; a failed build with no Lean error position is `crashed` (e.g. an OOM-killed `lean`). Slower: every mutant rebuilds the path. Off by default.
+
+## How a mutant is judged
+The baseline is elaborated once, keeping the state before every command and what each command cost. A mutant then:
+1. starts from the state before the command it mutates;
+2. runs the rest with every tactic proof replaced by `sorry` -- this catches stillborn mutants and everything that is not a proof;
+3. runs for real, cheapest first and stopping at the first failure, only the proofs whose statement or baseline proof term reaches the mutated definition.
+
+A proof is deferred in step 2 only if sorrying it in the baseline leaves the same statements behind; a command that reads proof terms (`#print axioms` under `#guard_msgs`) keeps the proofs it names real.
+
+Step 3 trusts the baseline proof term: a tactic that looks at the mutated definition without leaving it in the term (a failed `first` branch, an unused `simp` lemma with a hypothesis about it) is not re-run.
 
 ## Benchmark
 `./bench.sh <rev> <project-dir> <target.lean> [killer.lean ..]` runs `Mutate.lean` of `<rev>` and of the working tree on the same 40-mutant sample, prints wall time and peak RSS of both, and fails when any mutant changes class.

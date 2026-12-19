@@ -324,12 +324,143 @@ def runFrom (ic : Parser.InputContext) (st : Frontend.State) : IO Frontend.State
   let (_, s) ← (processUntilError.run { inputCtx := ic }).run st
   return s
 
--- the state before every command, then the final one: a mutant forks from the state before its
--- own command, the prefix it shares with the baseline is never elaborated twice
-partial def trail (ic : Parser.InputContext) (st : Frontend.State) (acc : Array Frontend.State) :
-    IO (Array Frontend.State) := do
-  let (done, s) ← (Frontend.processCommand.run { inputCtx := ic }).run st
-  if done then return (acc.push st).push s else trail ic s (acc.push st)
+def sorried (st : Frontend.State) (b : Bool) : Frontend.State :=
+  match st.commandState.scopes with
+  | h :: t => { st with commandState.scopes := { h with opts := h.opts.setBool `debug.byAsSorry b } :: t }
+  | [] => st
+
+-- one command; `z` replaces its tactic proofs of propositions with sorry
+def step (ic : Parser.InputContext) (st : Frontend.State) (z : Bool) : IO (Bool × Frontend.State) := do
+  let (done, s) ← (Frontend.processCommand.run { inputCtx := ic }).run (if z then sorried st true else st)
+  return (done, if z then sorried s false else s)
+
+-- the state before every command, then the final one, and what each command cost: a mutant forks
+-- from the state before its own command, the prefix it shares with the baseline is never
+-- elaborated twice
+partial def trail (ic : Parser.InputContext) (st : Frontend.State) (sn : Array Frontend.State)
+    (tm : Array Nat) : IO (Array Frontend.State × Array Nat) := do
+  let t ← IO.monoMsNow
+  let (done, s) ← step ic st false
+  let tm := tm.push ((← IO.monoMsNow) - t)
+  if done then return ((sn.push st).push s, tm) else trail ic s (sn.push st) tm
+
+-- from command i to the first error. Commands flagged in `lz` run sorried, and the state before
+-- each of them is kept so its proof can be run for real later, alone.
+partial def defer (ic : Parser.InputContext) (lz : Array Bool) (i : Nat) (st : Frontend.State)
+    (acc : Array (Nat × Frontend.State)) : IO (Frontend.State × Array (Nat × Frontend.State)) := do
+  let z := lz.getD i false
+  let (done, s) ← step ic st z
+  let acc := if z then acc.push (i, st) else acc
+  if done || s.commandState.messages.hasErrors then return (s, acc)
+  defer ic lz (i + 1) s acc
+
+-- the commands that fail when everything in `lz` is sorried
+partial def audit (ic : Parser.InputContext) (lz : Array Bool) (i : Nat) (st : Frontend.State)
+    (bad : Array Nat) : IO (Array Nat) := do
+  let (done, s) ← step ic { st with commandState.messages := {} } (lz.getD i false)
+  let bad := if s.commandState.messages.hasErrors then bad.push i else bad
+  if done then return bad else audit ic lz (i + 1) s bad
+
+partial def idents (s : Syntax) : Array Name :=
+  if s.isIdent then #[s.getId] else s.getArgs.flatMap idents
+
+-- `lemma` is Mathlib's `theorem`. Only a `by` block can be sorried.
+partial def isProof (c : Syntax) : Bool :=
+  if c.isOfKind ``Lean.Parser.Command.in then isProof (c.getArg 2)
+  else
+    ((match c.getKind with | .str _ "lemma" => true | _ => false) ||
+     (c.isOfKind ``Lean.Parser.Command.declaration &&
+      ((c.getArg 1).isOfKind ``Lean.Parser.Command.theorem ||
+       (c.getArg 1).isOfKind ``Lean.Parser.Command.example))) &&
+    (c.find? (·.isOfKind ``Lean.Parser.Term.byTactic)).isSome
+
+-- `own`: the command that added a constant. `rev`: who depends on a constant's meaning -- a
+-- theorem only through its statement, its proof is invisible to whoever uses it. `full`:
+-- everything local a constant mentions, proof included.
+structure Deps where
+  own : Std.HashMap Name Nat
+  added : Array (Array Name)
+  rev : Std.HashMap Name (Array Name)
+  full : Std.HashMap Name (Array Name)
+
+def deps (sn : Array Frontend.State) (env : Environment) : Deps := Id.run do
+  let cs := env.constants.map₂.toList
+  let mut own : Std.HashMap Name Nat := {}
+  for (n, _) in cs do
+    let mut lo := 0
+    let mut hi := sn.size - 1
+    while lo + 1 < hi do
+      let m := (lo + hi) / 2
+      if (sn[m]?.map (·.commandState.env.constants.map₂.contains n)).getD false then hi := m else lo := m
+    own := own.insert n lo
+  let mut added : Array (Array Name) := Array.replicate (sn.size - 1) #[]
+  let mut rev : Std.HashMap Name (Array Name) := {}
+  let mut full : Std.HashMap Name (Array Name) := {}
+  for (n, ci) in cs do
+    added := added.modify (own.getD n 0) (·.push n)
+    let f := ci.getUsedConstantsAsSet.toArray.filter own.contains
+    full := full.insert n f
+    let sem := match ci with
+      | .thmInfo v => v.type.getUsedConstants.filter own.contains
+      | _ => f
+    for r in sem do rev := rev.insert r ((rev.getD r #[]).push n)
+  return { own, added, rev, full }
+
+def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet Name := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  let mut todo := roots
+  for n in roots do seen := seen.insert n
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    for m in g.getD n #[] do
+      if !seen.contains m then
+        seen := seen.insert m
+        todo := todo.push m
+  return seen
+
+-- the commands whose proofs can notice a mutant of command i: the statement or the baseline
+-- proof term reaches what i defines. `example`s leave no constant behind, so they always count.
+def tests (d : Deps) (i : Nat) : Array Bool :=
+  let ks := d.added.getD i #[]
+  let s := reach d.rev ks
+  d.added.mapIdx fun j ns =>
+    j > i && (ks.isEmpty || ns.isEmpty ||
+      ns.any fun n => s.contains n || (d.full.getD n #[]).any s.contains)
+
+-- a proof command is deferred when sorrying it leaves the same statements behind
+def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Frontend.State)
+    (d : Deps) : IO (Array Bool) := do
+  let fm := fin.commandState.env.constants.map₂
+  let mut lz := #[]
+  for i in [0:sn.size - 1] do
+    let mut ok := false
+    if let (some st, some nx) := (sn[i]?, sn[i + 1]?) then
+      if isProof fin.commands[i]! then
+        let (_, s) ← step ic st true
+        let m := s.commandState.env.constants.map₂
+        let ns := d.added.getD i #[]
+        ok := !s.commandState.messages.hasErrors && s.parserState.pos == nx.parserState.pos &&
+          (ns.isEmpty || ns.any m.contains) &&
+          ns.all fun n => match m.find? n, fm.find? n with
+            | some a, some b => a.type == b.type
+            | _, _ => true
+    lz := lz.push ok
+  -- a command that reads proof terms (`#print axioms` under `#guard_msgs`) fails once its
+  -- theorems are sorried: keep real whatever it names, with everything their proofs use
+  let some st0 := sn[0]? | return lz
+  repeat
+    let bad ← audit ic lz 0 st0 #[]
+    if bad.isEmpty then break
+    let ids := bad.flatMap fun c => idents fin.commands[c]!
+    let rs := d.own.toArray.filterMap fun (n, _) => if ids.any (·.isSuffixOf n) then some n else none
+    let mut nl := lz
+    for c in bad do nl := nl.setIfInBounds c false
+    for n in reach d.full rs do nl := nl.setIfInBounds (d.own.getD n 0) false
+    if nl == lz then nl := lz.mapIdx fun j b => b && j > bad.foldl max 0
+    if nl == lz then throw <| IO.userError "baseline does not elaborate with deferred proofs"
+    lz := nl
+  return lz
 
 abbrev Site := String × String × String.Pos.Raw × String.Pos.Raw × String
 
@@ -516,7 +647,7 @@ unsafe def main (args : List String) : IO Unit := do
   -- info trees and linters cost time and cannot kill a mutant
   let cs := { Command.mkState env {} (({} : Options).setBool `linter.all false) with
     infoState.enabled := false }
-  let sn ← trail ic { commandState := cs, parserState := mpst, cmdPos := mpst.pos } #[]
+  let (sn, tm) ← trail ic { commandState := cs, parserState := mpst, cmdPos := mpst.pos } #[] #[]
   let baseMs := (← IO.monoMsNow) - t0
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
@@ -524,14 +655,33 @@ unsafe def main (args : List String) : IO Unit := do
     for m in fin.commandState.messages.toList do
       if m.severity == .error then IO.eprintln (← m.toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
+  let d := deps sn fin.commandState.env
+  let lz ← lazies ic sn fin d
+  let ix (p : String.Pos.Raw) : Nat := (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
+  let mut ts : Std.HashMap Nat (Array Bool) := {}
+  for (_, _, p, _, _) in sites do
+    if !ts.contains (ix p) then ts := ts.insert (ix p) (tests d (ix p))
   if verbose then
-    IO.println s!"baseline elaborates in {baseMs}ms\n"
+    IO.println s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n"
     (← IO.getStdout).flush
+  let verdict (i : Nat) (fs : Frontend.State) : Option String :=
+    if !fs.commandState.messages.hasErrors then none
+    else some ((if fs.commands.size == i + 1 then "stillborn" else "killed") ++ "  " ++
+      (fs.commands.back?.map cName).getD "?")
   drive verbose tag jobs sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
-    let i := (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
+    let ic2 := Parser.mkInputContext msrc name
+    let i := ix p
     let some st := sn[i]? | return some "crashed  ?"
-    let fs ← runFrom (Parser.mkInputContext msrc name) st
-    if !fs.commandState.messages.hasErrors then return none
-    let tag := if fs.commands.size == i + 1 then "stillborn" else "killed"
-    return some (tag ++ "  " ++ (fs.commands.back?.map cName).getD "?")
+    let (fs, sts) ← defer ic2 (lz.setIfInBounds i false) i st #[]
+    if fs.commandState.messages.hasErrors then return verdict i fs
+    -- a mutant that splits into other commands makes the deferral map meaningless
+    if fs.commands.size != fin.commands.size then return verdict i (← runFrom ic2 st)
+    let t := ts.getD i #[]
+    let ord := ((sts.mapIdx fun k (j, _) => (tm.getD j 0, k, j)).filter (t.getD ·.2.2 true)).qsort
+      (·.1 < ·.1)
+    for (_, k, _) in ord do
+      if let some (_, s) := sts[k]? then
+        let (_, s') ← step ic2 s false
+        if s'.commandState.messages.hasErrors then return verdict i s'
+    return none
