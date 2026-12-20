@@ -175,10 +175,6 @@ def modOf (p : String) : String :=
 def modPath (m : String) : String :=
   m.replace "." "/" ++ ".lean"
 
-def importsOf (h : String) : List String :=
-  (h.splitOn "\n").filterMap fun l =>
-    if l.startsWith "import " then some (String.Pos.Raw.extract l ⟨7⟩ l.rawEndPos) else none
-
 partial def gather (m : String)
     (st : List String × List (String × String × List String)) :
     IO (List String × List (String × String × List String)) := do
@@ -189,7 +185,7 @@ partial def gather (m : String)
   let (hdr, _, _) ← Parser.parseHeader (Parser.mkInputContext s path)
   let he := hdr.raw.getTailPos?.getD ⟨0⟩
   let body := String.Pos.Raw.extract s he s.rawEndPos
-  let imps := importsOf (String.Pos.Raw.extract s ⟨0⟩ he)
+  let imps := ((headerToImports hdr).toList.map (·.module.toString)).filter (· != "Init")
   let mut st := (m :: st.1, (m, body, imps) :: st.2)
   for i in imps do st ← gather i st
   return st
@@ -664,9 +660,17 @@ unsafe def main (args : List String) : IO Unit := do
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
     return
   let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
-  let imps := (g.foldl (fun a e => a ++ e.2.2) []).foldl
-    (fun a m => if a.contains m || inSet.contains m then a else a ++ [m]) []
-  let header := String.join (imps.map fun m => s!"import {m}\n")
+  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import))) fun a m => do
+    let p := modPath m
+    let (h, _, _) ← Parser.parseHeader (Parser.mkInputContext (← IO.FS.readFile p) p)
+    return a.push (!h.raw[0].isNone, headerToImports h)
+  let isMod := hs.all (·.1)
+  let ls := hs.foldl (fun a h => h.2.foldl (fun a i =>
+    if i.module == `Init || inSet.contains i.module.toString then a else
+    let l := (if isMod && i.isExported then "public " else "") ++ (if isMod && i.isMeta then "meta " else "") ++
+      "import " ++ (if isMod && i.importAll then "all " else "") ++ i.module.toString ++ "\n"
+    if a.contains l then a else a ++ [l]) a) ([] : List String)
+  let header := (if isMod then "module\n\n" else "") ++ String.join ls
   let tBody := bodyOf t
   let src := header ++ tBody ++ String.join ((ord.drop 1).map fun m => "\n" ++ bodyOf m)
   let fEnd := (header ++ tBody).rawEndPos
