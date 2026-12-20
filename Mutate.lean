@@ -410,6 +410,14 @@ def boot (ic : Parser.InputContext) (env : Environment) (mpst : ModuleParserStat
 def ixOf (sn : Array Frontend.State) (p : String.Pos.Raw) : Nat :=
   (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
 
+-- command j starts between the state before it and the one after it; `eoi` starts where the input ends
+def aligned (sn : Array Frontend.State) (cs : Array Syntax) : Bool :=
+  cs.size + 1 == sn.size && (cs.mapIdx fun j c =>
+    match c.getPos?, sn[j]?, sn[j + 1]? with
+    | some p, some a, some b =>
+      a.parserState.pos ≤ p && (p < b.parserState.pos || c.isOfKind ``Lean.Parser.Command.eoi)
+    | _, _, _ => true).all id
+
 partial def inPre (c : Syntax) : Array Syntax :=
   if c.isOfKind ``Lean.Parser.Command.in then #[c.getArg 0] ++ inPre (c.getArg 2) else #[]
 
@@ -490,7 +498,8 @@ def elabTime (env : Environment) (ci : ConstantInfo) : Bool :=
 -- and `implemented_by` target included; `use` is its inverse. `rev`: who depends on a constant's
 -- meaning -- a theorem only through its statement, its proof is invisible to whoever uses it,
 -- except for the theorems in `tv`: a definition mentions them in its value and may compute
--- through the proof. `et`: see `elabTime`.
+-- through the proof. `et`: see `elabTime`. `wr`: for a name component, the commands writing an
+-- identifier that has it -- all that a branch tried and dropped leaves behind.
 structure Deps where
   own : Std.HashMap Name Nat
   added : Array (Array Name)
@@ -499,8 +508,9 @@ structure Deps where
   use : Std.HashMap Name (Array Name)
   et : Std.HashSet Name
   tv : Std.HashSet Name
+  wr : Std.HashMap Name (Array Nat)
 
-def deps (sn : Array Frontend.State) (env : Environment) : Deps := Id.run do
+def deps (sn : Array Frontend.State) (env : Environment) (cm : Array Syntax) : Deps := Id.run do
   let cs := env.constants.map₂.toList
   let mut own : Std.HashMap Name Nat := {}
   let mut thm : Std.HashSet Name := {}
@@ -533,7 +543,14 @@ def deps (sn : Array Frontend.State) (env : Environment) : Deps := Id.run do
       | .thmInfo v => if tv.contains n then full.getD n #[] else v.type.getUsedConstants.filter own.contains
       | _ => full.getD n #[]
     for r in sem do rev := rev.insert r ((rev.getD r #[]).push n)
-  return { own, added, rev, full, use, et, tv }
+  let mut wr : Std.HashMap Name (Array Nat) := {}
+  for j in [0:cm.size] do
+    for x in idents cm[j]! do
+      for c in x.components do
+        wr := wr.alter c fun
+          | some a => some (if a.back? == some j then a else a.push j)
+          | none => some #[j]
+  return { own, added, rev, full, use, et, tv, wr }
 
 def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet Name := Id.run do
   let mut seen : Std.HashSet Name := {}
@@ -549,14 +566,24 @@ def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet
   return seen
 
 -- the commands whose proofs can notice a mutant of command i: the statement or the baseline
--- proof term reaches what i defines. `example`s leave no constant behind, so they always count,
--- and so does everything after the first elaboration-time constant the mutant reaches.
-def tests (d : Deps) (i : Nat) : Array Bool :=
+-- proof term reaches what i defines, or the command writes an identifier that can name it -- some
+-- component of the identifier is the last component of a constant the mutant reaches, as `open`
+-- and field notation shorten names. `example`s leave no constant behind, so they always count, and
+-- so does everything after the first command that defines an elaboration-time constant and is
+-- reached by the mutant or writes such an identifier.
+def tests (d : Deps) (i : Nat) : Array Bool := Id.run do
   let ks := d.added.getD i #[]
   let s := reach d.rev ks
-  let cut := s.fold (fun c n => if d.et.contains n then min c (d.own.getD n 0) else c) d.added.size
-  d.added.mapIdx fun j ns =>
-    j > i && (ks.isEmpty || ns.isEmpty || j > cut ||
+  let mut cut := s.fold (fun c n => if d.et.contains n then min c (d.own.getD n 0) else c) d.added.size
+  let ls := s.fold (fun a n => a.insert (n.componentsRev.headD .anonymous)) ({} : Std.HashSet Name)
+  let mut w := Array.replicate d.added.size false
+  for c in ls do
+    for j in d.wr.getD c #[] do
+      if i < j then
+        w := w.set! j true
+        if (d.added.getD j #[]).any d.et.contains then cut := min cut j
+  return d.added.mapIdx fun j ns =>
+    j > i && (ks.isEmpty || ns.isEmpty || j > cut || w[j]! ||
       ns.any fun n => s.contains n || (d.full.getD n #[]).any s.contains)
 
 def sufs : List Name → List Name
@@ -863,7 +890,9 @@ unsafe def main (args : List String) : IO Unit := do
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
   if all.isEmpty then noSites
-  let d := deps sn fin.commandState.env
+  if !aligned sn fin.commands then
+    throw <| IO.userError "baseline commands do not line up with their states"
+  let d := deps sn fin.commandState.env fin.commands
   let lz ← lazies ic sn fin d
   let ix := ixOf sn
   let mut ts : Std.HashMap Nat (Array Bool) := {}
