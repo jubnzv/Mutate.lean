@@ -149,8 +149,17 @@ def bodyVals (src : String) (b : Syntax) : Array (String × String.Pos.Raw × St
       for c in vals do acc := acc.push ("body", p, q, ":= " ++ c)
   return acc
 
-def isSpec (c : Syntax) : Bool :=
-  (c.find? (fun s => s.isOfKind ``Lean.Parser.Term.prop || (s.isIdent && s.getId == `Prop))).isSome
+partial def endsProp (t : Syntax) : Bool :=
+  if t.isOfKind ``Lean.Parser.Term.prop then true
+  else if t.isOfKind ``Lean.Parser.Term.paren then endsProp (t.getArg 1)
+  else if t.isOfKind ``Lean.Parser.Term.arrow || t.isOfKind ``Lean.Parser.Term.depArrow ||
+      t.isOfKind ``Lean.Parser.Term.forall then endsProp t.getArgs.back!
+  else false
+
+def isSpec (d : Syntax) : Bool :=
+  match d.find? (fun s => s.isOfKind ``Lean.Parser.Command.declSig || s.isOfKind ``Lean.Parser.Command.optDeclSig) with
+  | some g => ((g.getArg 1).find? (·.isOfKind ``Lean.Parser.Term.typeSpec)).any (endsProp <| ·.getArg 1)
+  | none => false
 def cName (c : Syntax) : String :=
   match c.find? (·.isOfKind ``Lean.Parser.Command.declId) with
   | some d => (d.getArg 0).getId.toString | none => "?"
@@ -639,13 +648,13 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
   let mut sites := #[]
   for i in [0:cmds.size] do
     let c := cmds[i]!
-    if isDef c && !isSpec c then
+    if isDef c then
       if let some cp := c.getPos? then
         if cp ≤ fEnd then
           let r := rcs.getD i fun _ => false
           for m in members c do
             let nm := cName m
-            if keepDef o nm then
+            if keepDef o nm && !isSpec m then
               for b in bodies m do
                 for s in collect src r b do
                   if keepOp o s.1 then sites := sites.push (nm, s)
