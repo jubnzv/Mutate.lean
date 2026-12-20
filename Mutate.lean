@@ -37,15 +37,13 @@ def ext (src : String) (x : Syntax) : Option String :=
 def wrap (src : String) (x : Syntax) : Option String :=
   (ext src x).map fun t => if x.isOfKind ``Lean.Parser.Term.paren then t else "(" ++ t ++ ")"
 
--- lowercase head: `xs.take n` has receiver `xs`, `List.take n xs` is a namespace call
-def recv (src : String) (f : Syntax) : Option String :=
+-- `rc` tells a namespace call (`List.take n xs`, the whole name is a constant) from a receiver
+-- (`xs.take n`, a local or a constant followed by a field)
+def recv (src : String) (rc : Name → Bool) (f : Syntax) : Option String :=
   if f.isOfKind ``Lean.Parser.Term.proj then wrap src (f.getArg 0)
-  else match f.isIdent, f.getId.components with
-    | true, h :: _ :: _ =>
-      if h.toString.front.isLower then
-        (ext src f).map fun t => String.intercalate "." (t.splitOn ".").dropLast
-      else none
-    | _, _ => none
+  else if f.isIdent && 2 ≤ f.getId.getNumParts && !rc f.getId then
+    (ext src f).map fun t => String.intercalate "." (t.splitOn ".").dropLast
+  else none
 
 def identSwaps : List (Name × String) :=
   [(`min,"max"),(`max,"min"),(`Nat.min,"Nat.max"),(`Nat.max,"Nat.min"),
@@ -53,9 +51,10 @@ def identSwaps : List (Name × String) :=
    (`sub?,"add?"),(`mod?,"div?"),
    (`Nat.ble,"Nat.blt"),(`Nat.blt,"Nat.ble")]
 
-partial def collect (src : String) (s : Syntax) : Array (String × String.Pos.Raw × String.Pos.Raw × String) := Id.run do
+partial def collect (src : String) (rc : Name → Bool) (s : Syntax) :
+    Array (String × String.Pos.Raw × String.Pos.Raw × String) := Id.run do
   let mut acc := #[]
-  for a in s.getArgs do acc := acc ++ collect src a
+  for a in s.getArgs do acc := acc ++ collect src rc a
   if let some (_, tag, rs) := swaps.find? (·.1 == s.getKind) then
     if s.getArgs.size > 1 then
       if let (some p, some q) := (s.getArgs[1]!.getPos?, s.getArgs[1]!.getTailPos?) then
@@ -105,7 +104,7 @@ partial def collect (src : String) (s : Syntax) : Array (String × String.Pos.Ra
       if let (some a, some b) := (wrap src (s.getArg (n - 3)), wrap src (s.getArg (n - 1))) then
         if a != b then acc := acc.push ("cbe", p, q, a) |>.push ("cbe", p, q, b)
     if s.isOfKind ``Lean.Parser.Term.app then
-      if let some r := recv src (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
+      if let some r := recv src rc (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
     if s.isOfKind ``Lean.Parser.Term.pipeProj then
       if let some r := wrap src (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
   -- next arm only: all-pairs is quadratic, a 139-arm decoder alone yields 19k mutants
@@ -361,6 +360,49 @@ partial def trail (ic : Parser.InputContext) (st : Frontend.State) (sn : Array F
   if done || s.commandState.messages.hasErrors then return ((sn.push st).push s, tm)
   trail ic s (sn.push st) tm
 
+def boot (ic : Parser.InputContext) (env : Environment) (mpst : ModuleParserState) (fast : Bool) :
+    IO (Array Frontend.State × Array Nat) :=
+  let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
+  trail ic { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
+
+-- the command containing `p`: its index in `sn`, the state before every command
+def ixOf (sn : Array Frontend.State) (p : String.Pos.Raw) : Nat :=
+  (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
+
+partial def inPre (c : Syntax) : Array Syntax :=
+  if c.isOfKind ``Lean.Parser.Command.in then #[c.getArg 0] ++ inPre (c.getArg 2) else #[]
+
+-- a namespaced declaration is elaborated inside that namespace
+def declNs (c : Syntax) : Name :=
+  match c.find? (·.isOfKind ``Lean.Parser.Command.declId) with
+  | some d => if (`_root_).isPrefixOf (d.getArg 0).getId then .anonymous else (d.getArg 0).getId.getPrefix
+  | none => .anonymous
+
+-- `open X in` is no part of the scope before the command: its prefixes are elaborated from that
+-- state as a tiny input of their own
+def scopeOf (src : String) (st : Frontend.State) (c : Syntax) : IO Command.Scope := do
+  let plain := st.commandState.scopes.head!
+  let mut s := { st with commandState.messages := {} }
+  try
+    for x in inPre c do
+      let some t := ext src x | return plain
+      let (_, s') ← step (Parser.mkInputContext t "<in>") { s with parserState := {}, cmdPos := ⟨0⟩ } false
+      if s'.commandState.messages.hasErrors then return plain
+      s := s'
+    return s.commandState.scopes.head!
+  catch _ => return plain
+
+-- per command, whether a name written in it resolves to a constant, field accesses excluded
+def resolvers (src : String) (env : Environment) (sn : Array Frontend.State) (cmds : Array Syntax) :
+    IO (Array (Name → Bool)) :=
+  cmds.mapM fun c => do
+    let some p := c.getPos? | return fun _ => false
+    if !isDef c then return fun _ => false
+    let some st := sn[ixOf sn p]? | return fun _ => false
+    let sc ← scopeOf src st c
+    let ns := sc.currNamespace ++ declNs c
+    return fun n => (ResolveName.resolveGlobalName env sc.opts ns sc.openDecls n).any (·.2.isEmpty)
+
 -- from command i to the first error. Commands flagged in `lz` run sorried, and the state before
 -- each of them is kept so its proof can be run for real later, alone.
 partial def defer (ic : Parser.InputContext) (lz : Array Bool) (i : Nat) (st : Frontend.State)
@@ -518,15 +560,18 @@ def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Fronten
 
 abbrev Site := String × String × String.Pos.Raw × String.Pos.Raw × String
 
-def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.Raw) :
-    Array Site := Id.run do
+-- `rcs` is per command; a command without one treats every dotted callee as a receiver
+def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.Raw)
+    (rcs : Array (Name → Bool)) : Array Site := Id.run do
   let mut sites := #[]
-  for c in cmds do
+  for i in [0:cmds.size] do
+    let c := cmds[i]!
     if isDef c && !isSpec c && keepDef o (cName c) then
       if let some cp := c.getPos? then
         if cp ≤ fEnd then
+          let r := rcs.getD i fun _ => false
           for b in bodies c do
-            for s in collect src b do
+            for s in collect src r b do
               if keepOp o s.1 then sites := sites.push (cName c, s)
             for s in bodyVals src b do
               if keepOp o s.1 then sites := sites.push (cName c, s)
@@ -644,7 +689,11 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     throw <| IO.userError "header import failed"
   let pm : ParserModuleContext := { env := env, options := {} }
   let cmds := parseAll ic pm mpst ms #[]
-  let (sites, tag) := pick o (siteList o orig cmds orig.rawEndPos)
+  if (siteList o orig cmds orig.rawEndPos #[]).isEmpty then noSites
+  let (sn, _) ← boot ic env mpst true
+  let some fin := sn.back? | throw <| IO.userError "empty baseline"
+  let rcs ← resolvers orig fin.commandState.env sn cmds
+  let (sites, tag) := pick o (siteList o orig cmds orig.rawEndPos rcs)
   if sites.isEmpty then noSites
   if o.verbose then
     IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
@@ -717,17 +766,13 @@ unsafe def main (args : List String) : IO Unit := do
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
   let pm : ParserModuleContext := { env := env, options := {} }
-  let (sites, tag) := pick o (siteList o src (parseAll ic pm mpst ms #[]) fEnd)
-  if verbose then IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
-  if sites.isEmpty then noSites
-  (← IO.getStdout).flush
+  let cmds := parseAll ic pm mpst ms #[]
+  if (siteList o src cmds fEnd #[]).isEmpty then noSites
   let t0 ← IO.monoMsNow
   -- info trees and linters cost time; they go only when nothing can turn a warning into a
   -- verdict, i.e. the source neither guards messages nor makes warnings errors
   let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
-  let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
-  let (sn, tm) ← trail ic
-    { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
+  let (sn, tm) ← boot ic env mpst fast
   let baseMs := (← IO.monoMsNow) - t0
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
@@ -735,9 +780,14 @@ unsafe def main (args : List String) : IO Unit := do
     for m in fin.commandState.messages.toList do
       if m.severity == .error then IO.eprintln (← m.toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
+  let rcs ← resolvers src fin.commandState.env sn cmds
+  let (sites, tag) := pick o (siteList o src cmds fEnd rcs)
+  if verbose then IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
+  if sites.isEmpty then noSites
+  (← IO.getStdout).flush
   let d := deps sn fin.commandState.env
   let lz ← lazies ic sn fin d
-  let ix (p : String.Pos.Raw) : Nat := (sn.findIdx? (p < ·.parserState.pos)).getD sn.size - 1
+  let ix := ixOf sn
   let mut ts : Std.HashMap Nat (Array Bool) := {}
   for (_, _, p, _, _) in sites do
     if !ts.contains (ix p) then ts := ts.insert (ix p) (tests d (ix p))
