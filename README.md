@@ -6,15 +6,15 @@ Mutate.lean is a mutation testing tool for Lean4. It checks that your theorems c
 2. **Finding bugs** – surviving mutants show what the proofs don't cover. Those gaps often hide completeness bugs in the spec, and sometimes bugs in the implementation it models.
 
 ## Usage
-The tool requires **Lean >=4.28**. It is supposed to always support the latest version of Lean because it internally uses the Lean compiler frontend.
+The tool is built on the Lean compiler frontend, so it tracks the latest Lean release. Versions older than [lean-toolchain](./lean-toolchain) may not work.
 
-Clone the repo and run it from the target project's `lake` dir:
+Clone the repo and run the tool from your project's Lake directory:
 ```
 cd <your-lean-project>
 lake env lean --run /path/to/Mutate.lean/Mutate.lean [<options>] YourFile.lean [Killer.lean ..]
 ```
 
-See options and usage scenarios in [docs/usage.md](./docs/usage.md).
+See [docs/usage.md](./docs/usage.md) for options and scenarios.
 
 ## Acknowledgments
 * [MutDafny](https://github.com/MutDafny/mutdafny) -- ported their `odl`, `mnr`, `cbr`, `cbe`, `unary` mutations and the `++`/`∘` swap in `operands`
