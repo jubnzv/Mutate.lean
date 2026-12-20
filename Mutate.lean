@@ -181,15 +181,32 @@ def memberAt (c : Syntax) (x : String.Pos.Raw) : Syntax :=
   let ms := members c
   (spanAt ms x).elim c fun k => ms[k]!
 
-def named (c : Syntax) (x : String.Pos.Raw) (loc : String) : String :=
-  let n := cName (memberAt c x)
-  if n == "?" then loc else n
+-- the command that fails: its name, and the module and line of its first error
+structure W where
+  n : Option String := none
+  m : Option String := none
+  l : Option Nat := none
+
+inductive V where
+  | killed (w : W)
+  | survived
+  | stillborn (w : W)
+  | crashed (w : W)
+
+def W.str : W → String
+  | { n := some n, .. } => n
+  | { m := some m, l := some l, .. } => s!"{m}:{l}"
+  | { m := some m, .. } => m
+  | _ => "?"
+
+def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option (String × Position)) : W :=
+  { n := (c.map fun c => cName (memberAt c x)).filter (· != "?"), m := loc.map (·.1), l := loc.map (·.2.line) }
 
 -- `p` is the mutation site, `e` the first error, both in the original text
-def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : String) : String :=
-  match spanAt cmds e with
-  | some k => (if spanAt cmds p == some k then "stillborn" else "killed") ++ "  " ++ named cmds[k]! e loc
-  | none => "killed  " ++ loc
+def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : Option (String × Position)) : V :=
+  let k := spanAt cmds e
+  let w := who (k.map (cmds[·]!)) e loc
+  if k.isSome && spanAt cmds p == k then .stillborn w else .killed w
 
 -- where a position of the mutated text sat in the original, `[p, q)` having become `r`
 def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Pos.Raw :=
@@ -197,11 +214,15 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
   else if e.byteIdx < p.byteIdx + r.utf8ByteSize then p
   else ⟨e.byteIdx + q.byteIdx - p.byteIdx - r.utf8ByteSize⟩
 
--- `lay`: per spliced module, where its body starts in the splice and on which line of its own file
-def locate (lay : Array (String × String.Pos.Raw × Nat)) (fm : FileMap) (o : String.Pos.Raw) : String :=
-  match lay.findRev? (·.2.1 ≤ o) with
-  | some (m, s, l) => s!"{m}:{l + (fm.toPosition o).line - (fm.toPosition s).line}"
-  | none => "?"
+-- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`)
+structure Lay where
+  m : String
+  s : String.Pos.Raw
+  h : String.Pos.Raw
+  f : FileMap
+
+def locate (lay : Array Lay) (o : String.Pos.Raw) : Option (String × Position) :=
+  (lay.findRev? (·.s ≤ o)).map fun l => (l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩)
 
 def modOf (p : String) : String :=
   ((p.replace "./" "").replace ".lean" "").replace "/" "."
@@ -632,12 +653,11 @@ def oneLine (s : String) : String := Id.run do
       w := ""
   return o ++ f w
 
--- `judge` returns `none` for a survivor. `w` workers pull sites off a shared counter, so lines
--- come out as mutants finish and `[i/n]` is the site, not the arrival order. Every line is
--- flushed so redirected output is live, and verbose mode prints a measured ETA: a long run is
--- otherwise indistinguishable from a hung one.
+-- `w` workers pull sites off a shared counter, so lines come out as mutants finish and `[i/n]`
+-- is the site, not the arrival order. Every line is flushed so redirected output is live, and
+-- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
 def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
-    (judge : Site → IO (Option String)) : IO Unit := do
+    (judge : Site → IO V) : IO Unit := do
   let n := sites.size
   let next ← IO.mkRef 0
   let tal ← IO.mkRef (0, 0, 0, 0)
@@ -650,16 +670,17 @@ def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
       let v ← judge s
       let (k, sv, sb, cr) ← tal.modifyGet fun (k, sv, sb, cr) =>
         let t := match v with
-          | none => (k, sv + 1, sb, cr)
-          | some v =>
-            if v.startsWith "killed" then (k + 1, sv, sb, cr)
-            else if v.startsWith "stillborn" then (k, sv, sb + 1, cr)
-            else (k, sv, sb, cr + 1)
+          | .killed _ => (k + 1, sv, sb, cr)
+          | .survived => (k, sv + 1, sb, cr)
+          | .stillborn _ => (k, sv, sb + 1, cr)
+          | .crashed _ => (k, sv, sb, cr + 1)
         (t, t)
       let d := k + sv + sb + cr
       let line := match v with
-        | some v => s!"{nm}  {oneLine r}  {v}"
-        | none => s!"{nm}  -> {oneLine r}  survived"
+        | .killed w => s!"{nm}  {oneLine r}  killed  {w.str}"
+        | .survived => s!"{nm}  -> {oneLine r}  survived"
+        | .stillborn w => s!"{nm}  {oneLine r}  stillborn  {w.str}"
+        | .crashed w => s!"{nm}  {oneLine r}  crashed  {w.str}"
       let mut out := if verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
       if verbose && (d % 25 == 0 || d == n) then
         let el := (← IO.monoMsNow) - tStart
@@ -726,15 +747,16 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
     IO.println s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
     (← IO.getStdout).flush
+  let lay : Array Lay := #[{ m := t, s := ⟨0⟩, h := ⟨0⟩, f := ic.fileMap }]
   try
     drive o.verbose tag 1 sites fun (_, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       IO.FS.writeFile path msrc
-      let some (m, log) ← buildAll ord | return none
-      let some ps := errPos log | return some s!"crashed  {m}"
-      if m != t then return some s!"killed  {m}:{ps.line}"
+      let some (m, log) ← buildAll ord | return .survived
+      let some ps := errPos log | return .crashed { m }
+      if m != t then return .killed { m, l := ps.line }
       let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
-      return some (whoAt cmds p e (locate #[(t, ⟨0⟩, 1)] ic.fileMap e))
+      return whoAt cmds p e (locate lay e)
   finally
     IO.FS.writeFile path raw
     discard <| buildAll ord
@@ -767,11 +789,11 @@ unsafe def main (args : List String) : IO Unit := do
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
     return
   let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
-  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import × Nat))) fun a m => do
+  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import × String.Pos.Raw × FileMap))) fun a m => do
     let p := modPath m
     let c := Parser.mkInputContext (← readSrc p) p
     let (h, _, _) ← Parser.parseHeader c
-    return a.push (!h.raw[0].isNone, headerToImports h, (c.fileMap.toPosition (h.raw.getTailPos?.getD ⟨0⟩)).line)
+    return a.push (!h.raw[0].isNone, headerToImports h, h.raw.getTailPos?.getD ⟨0⟩, c.fileMap)
   let isMod := hs.all (·.1)
   let ls := hs.foldl (fun a h => h.2.1.foldl (fun a i =>
     if i.module == `Init || inSet.contains i.module.toString then a else
@@ -782,9 +804,10 @@ unsafe def main (args : List String) : IO Unit := do
   let tBody := bodyOf t
   let src := header ++ tBody ++ String.join ((ord.drop 1).map fun m => "\n" ++ bodyOf m)
   let fEnd := (header ++ tBody).rawEndPos
-  let l0 (m : String) : Nat := (((inSet.zip (hs.toList.map (·.2.2))).find? (·.1 == m)).map (·.2)).getD 1
-  let (lay, _) := ord.foldl (fun (a, s) m => (a.push (m, ⟨s⟩, l0 m), s + (bodyOf m).utf8ByteSize + 1))
-    ((#[] : Array (String × String.Pos.Raw × Nat)), header.utf8ByteSize)
+  let (lay, _) := ord.foldl (fun (a, s) m =>
+    let (_, _, _, h, f) := ((inSet.zip hs.toList).find? (·.1 == m)).get!
+    (a.push { m, s := ⟨s⟩, h, f }, s + (bodyOf m).utf8ByteSize + 1))
+    ((#[] : Array Lay), header.utf8ByteSize)
   let name := files.head!
   let ic := Parser.mkInputContext src name
   let (hdr, mpst, ms) ← Parser.parseHeader ic
@@ -822,22 +845,20 @@ unsafe def main (args : List String) : IO Unit := do
     IO.println s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n"
     (← IO.getStdout).flush
   let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
-      (fs : Frontend.State) : Option String :=
-    if !fs.commandState.messages.hasErrors then none
+      (fs : Frontend.State) : V :=
+    if !fs.commandState.messages.hasErrors then .survived
     else
-      let m := fs.commandState.messages.toList.find? (·.severity == .error)
-      let x := (m.map (ic2.fileMap.ofPosition ·.pos)).getD ⟨0⟩
-      let loc := if m.isSome then locate lay ic.fileMap (unshift p q r x) else "?"
-      some ((if fs.commands.size == i + 1 then "stillborn" else "killed") ++ "  " ++
-        (fs.commands.back?.map (named · x loc)).getD loc)
+      let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
+      let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
+      if fs.commands.size == i + 1 then .stillborn w else .killed w
   drive verbose tag jobs sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let i := ix p
     let vd := verdict i ic2 p q r
     -- past `#exit`: never elaborated, so nothing can kill it
-    if i + 1 ≥ sn.size then return none
-    let some st := sn[i]? | return some "crashed  ?"
+    if i + 1 ≥ sn.size then return .survived
+    let some st := sn[i]? | return .crashed {}
     let (fs, sts) ← defer ic2 (lz.setIfInBounds i false) i st #[]
     if fs.commandState.messages.hasErrors then return vd fs
     -- a mutant that splits into other commands makes the deferral map meaningless
@@ -849,4 +870,4 @@ unsafe def main (args : List String) : IO Unit := do
       if let some (_, s) := sts[k]? then
         let (_, s') ← step ic2 s false
         if s'.commandState.messages.hasErrors then return vd s'
-    return none
+    return .survived
