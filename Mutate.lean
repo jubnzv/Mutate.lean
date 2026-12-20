@@ -770,8 +770,9 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let (sn, _) ← boot ic env mpst true
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   let rcs ← resolvers orig fin.commandState.env sn cmds
-  let (sites, tag) := pick o (siteList o orig cmds orig.rawEndPos rcs)
-  if sites.isEmpty then noSites
+  let all := siteList o orig cmds orig.rawEndPos rcs
+  if all.isEmpty then noSites
+  let (sites, tag) := pick o all
   if o.verbose then
     say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
     say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
@@ -858,9 +859,10 @@ unsafe def main (args : List String) : IO Unit := do
       if m.severity == .error then IO.eprintln (← m.toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
   let rcs ← resolvers src fin.commandState.env sn cmds
-  let (sites, tag) := pick o (siteList o src cmds fEnd rcs)
+  let all := siteList o src cmds fEnd rcs
+  let (sites, tag) := pick o all
   if o.verbose then say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
-  if sites.isEmpty then noSites
+  if all.isEmpty then noSites
   let d := deps sn fin.commandState.env
   let lz ← lazies ic sn fin d
   let ix := ixOf sn
