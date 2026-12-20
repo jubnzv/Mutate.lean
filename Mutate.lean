@@ -193,13 +193,15 @@ def modOf (p : String) : String :=
 def modPath (m : String) : String :=
   m.replace "." "/" ++ ".lean"
 
+def readSrc (p : String) : IO String := return (← IO.FS.readFile p).crlfToLf
+
 partial def gather (m : String)
     (st : List String × List (String × String × List String)) :
     IO (List String × List (String × String × List String)) := do
   if st.1.contains m then return st
   let path := modPath m
   if !(← System.FilePath.pathExists path) then return (m :: st.1, st.2)
-  let s ← IO.FS.readFile path
+  let s ← readSrc path
   let (hdr, _, _) ← Parser.parseHeader (Parser.mkInputContext s path)
   let he := hdr.raw.getTailPos?.getD ⟨0⟩
   let body := String.Pos.Raw.extract s he s.rawEndPos
@@ -675,7 +677,8 @@ def buildAll (ord : List String) : IO (Option (String × String)) := do
 -- every module on the path elaborates against its own imports, unlike the spliced in-process mode
 unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let path := modPath t
-  let orig ← IO.FS.readFile path
+  let raw ← IO.FS.readFile path
+  let orig := raw.crlfToLf
   let t0 ← IO.monoMsNow
   if let some (m, log) ← buildAll ord then
     IO.eprintln log
@@ -709,7 +712,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
       let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
       return some (whoAt cmds p e (locate #[(t, ⟨0⟩, 1)] ic.fileMap e))
   finally
-    IO.FS.writeFile path orig
+    IO.FS.writeFile path raw
     discard <| buildAll ord
 
 unsafe def main (args : List String) : IO Unit := do
@@ -742,7 +745,7 @@ unsafe def main (args : List String) : IO Unit := do
   let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
   let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import × Nat))) fun a m => do
     let p := modPath m
-    let c := Parser.mkInputContext (← IO.FS.readFile p) p
+    let c := Parser.mkInputContext (← readSrc p) p
     let (h, _, _) ← Parser.parseHeader c
     return a.push (!h.raw[0].isNone, headerToImports h, (c.fileMap.toPosition (h.raw.getTailPos?.getD ⟨0⟩)).line)
   let isMod := hs.all (·.1)
