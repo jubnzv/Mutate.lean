@@ -716,50 +716,163 @@ def say (o : Opts) (s : String) : IO Unit := do
   h.putStr s
   h.flush
 
+def put (h : IO.FS.Handle) (j : Json) : IO Unit := do
+  h.putStr (j.compress ++ "\n")
+  h.flush
+
+structure J where
+  b : Nat := 0
+  t : String := ""
+  n : Nat := 0
+  z : Nat := 0
+  d : Std.HashMap Nat Nat := {}
+  u : Std.HashSet Nat := {}
+  f : Std.HashMap Nat (Nat × String) := {}
+
+def J.add (s : J) (now : Nat) (l : String) : J := Id.run do
+  let some j := (Json.parse l).toOption | return s
+  let g (k : String) : Option Nat := (j.getObjValAs? Nat k).toOption
+  let c (k : String) : String := ((j.getObjValAs? String k).toOption).getD ""
+  if let some i := g "s" then return { s with f := s.f.insertIfNew i (now, c "c") }
+  if let some i := g "d" then return { s with d := s.d.insert i ((g "v").getD 0), f := s.f.erase i }
+  if let some i := g "u" then return { s with u := s.u.insert i }
+  if let some b := g "b" then
+    return { s with b, t := c "t", n := (g "n").getD 0, z := (g "z").getD 0 }
+  return s
+
+def J.tal (s : J) : Nat × Nat × Nat × Nat :=
+  s.d.fold (init := (0, 0, 0, 0)) fun (k, sv, sb, cr) _ c =>
+    match c with
+    | 0 => (k + 1, sv, sb, cr)
+    | 1 => (k, sv + 1, sb, cr)
+    | 2 => (k, sv, sb + 1, cr)
+    | _ => (k, sv, sb, cr + 1)
+
+partial def drain (r : IO.FS.Handle) (s : J) (pe : String) (now : Nat) : IO (J × String) := do
+  let l := pe ++ (← r.getLine)
+  if l.endsWith "\n" then drain r (s.add now l) "" now else return (s, l)
+
+def V.cls : V → Nat
+  | .killed _ => 0
+  | .survived => 1
+  | .stillborn _ => 2
+  | .crashed _ => 3
+
+def rend (o : Opts) (src : String) (lay : Array Lay) (s : Site) (v : V) : String :=
+  if o.json then (row src lay s v).compress
+  else
+    let (nm, _, _, _, r) := s
+    match v with
+    | .killed w => s!"{nm}  {oneLine r}  killed  {w.str}"
+    | .survived => s!"{nm}  -> {oneLine r}  survived"
+    | .stillborn w => s!"{nm}  {oneLine r}  stillborn  {w.str}"
+    | .crashed w => s!"{nm}  {oneLine r}  crashed  {w.str}"
+
+-- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
+def emit (o : Opts) (n i d k sv sb el : Nat) (c : String) : IO Unit := do
+  let mut out := if o.json then "" else if o.verbose then s!"[{i + 1}/{n}] {c}\n" else s!"  {c}\n"
+  if o.verbose && (d % 25 == 0 || d == n) then
+    out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
+  if o.json then
+    IO.print ("\n" ++ c ++ "\n")
+    (← IO.getStdout).flush
+  say o out
+
+def tot (o : Opts) (tag : String) (t : Nat × Nat × Nat × Nat) : IO Unit := do
+  let (k, sv, sb, cr) := t
+  let crashed := if cr > 0 then s!"  crashed={cr}" else ""
+  say o s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}\n"
+
 -- `w` workers pull sites off a shared counter, so lines come out as mutants finish and `[i/n]`
 -- is the site, not the arrival order. Every line is flushed so redirected output is live, and
 -- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
--- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
+-- A supervised worker (`jn`) journals each site before and after it is judged, skips the sites
+-- already done and judges the suspects first, one at a time; only an unsupervised run prints the summary.
 def drive (o : Opts) (tag : String) (w : Nat) (src : String) (lay : Array Lay) (sites : Array Site)
-    (judge : Site → IO V) : IO Unit := do
+    (jn : Option (IO.FS.Handle × J)) (judge : Site → IO V) : IO Unit := do
   let n := sites.size
-  let next ← IO.mkRef 0
-  let tal ← IO.mkRef (0, 0, 0, 0)
-  let tStart ← IO.monoMsNow
-  let work : IO Unit := do
-    repeat
-      let i ← next.modifyGet fun k => (k, k + 1)
-      let some s := sites[i]? | break
-      let (nm, _, _, _, r) := s
-      let v ← judge s
-      let (k, sv, sb, cr) ← tal.modifyGet fun (k, sv, sb, cr) =>
-        let t := match v with
-          | .killed _ => (k + 1, sv, sb, cr)
-          | .survived => (k, sv + 1, sb, cr)
-          | .stillborn _ => (k, sv, sb + 1, cr)
-          | .crashed _ => (k, sv, sb, cr + 1)
-        (t, t)
-      let d := k + sv + sb + cr
-      let line := match v with
-        | .killed w => s!"{nm}  {oneLine r}  killed  {w.str}"
-        | .survived => s!"{nm}  -> {oneLine r}  survived"
-        | .stillborn w => s!"{nm}  {oneLine r}  stillborn  {w.str}"
-        | .crashed w => s!"{nm}  {oneLine r}  crashed  {w.str}"
-      let mut out := if o.json then "" else if o.verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
-      if o.verbose && (d % 25 == 0 || d == n) then
-        let el := (← IO.monoMsNow) - tStart
-        out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
-      if o.json then
-        IO.print ("\n" ++ (row src lay s v).compress ++ "\n")
-        (← IO.getStdout).flush
-      say o out
-  if w ≤ 1 then work
-  else
+  let js := jn.elim {} (·.2)
+  let tal ← IO.mkRef js.tal
+  let tStart ← if js.z == 0 then IO.monoMsNow else pure js.z
+  let run (w : Nat) (ids : Array Nat) : IO Unit := do
+    let next ← IO.mkRef 0
+    let work : IO Unit := do
+      repeat
+        let x ← next.modifyGet fun k => (k, k + 1)
+        let some i := ids[x]? | break
+        let s := sites[i]!
+        jn.forM fun (h, _) => put h (.mkObj [("s", i), ("c", rend o src lay s (.crashed {}))])
+        let v ← judge s
+        let (k, sv, sb, cr) ← tal.modifyGet fun (k, sv, sb, cr) =>
+          let t := match v with
+            | .killed _ => (k + 1, sv, sb, cr)
+            | .survived => (k, sv + 1, sb, cr)
+            | .stillborn _ => (k, sv, sb + 1, cr)
+            | .crashed _ => (k, sv, sb, cr + 1)
+          (t, t)
+        emit o n i (k + sv + sb + cr) k sv sb ((← IO.monoMsNow) - tStart) (rend o src lay s v)
+        jn.forM fun (h, _) => put h (.mkObj [("d", i), ("v", v.cls)])
     let ts ← (List.range w).mapM fun _ => IO.asTask (prio := .dedicated) work
     for t in ts do IO.ofExcept (← IO.wait t)
-  let (k, sv, sb, cr) ← tal.get
-  let crashed := if cr > 0 then s!"  crashed={cr}" else ""
-  say o s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}\n"
+  let (sus, rest) := ((Array.range n).filter (!js.d.contains ·)).partition js.u.contains
+  run 1 sus
+  run w rest
+  if jn.isNone then tot o tag (← tal.get)
+
+def argv : IO (Option (Array String)) := do
+  let some s := ((← (IO.FS.readBinFile "/proc/self/cmdline").toBaseIO).toOption).bind String.fromUTF8?
+    | return none
+  let xs := (s.splitOn "\x00").toArray.pop
+  return if xs.size < 2 then none else some (xs.extract 1 xs.size)
+
+partial def sup (o : Opts) (p : String) (r w : IO.FS.Handle) (a : Array String) (s : J) (pe : String) :
+    IO UInt32 := do
+  let ch ← IO.Process.spawn
+    { cmd := (← IO.appPath).toString, args := a, env := #[("MUTATE_J", some p)], stdin := .piped,
+      setsid := true }
+  let m := s.d.size + s.u.size
+  let rec poll (s : J) (pe : String) : IO (J × String × UInt32 × Array Nat) := do
+    IO.sleep 200
+    let x ← ch.tryWait
+    let (s, pe) ← drain r s pe (← IO.monoMsNow)
+    if let some c := x then return (s, pe, c, #[])
+    let t ← IO.monoMsNow
+    let h := ((s.f.toArray.filter fun (_, b, _) => t - b > 10 * s.b + 30000).map (·.1)).qsort (· < ·)
+    if h.isEmpty then return ← poll s pe
+    ch.kill
+    let c ← ch.wait
+    let (s, pe) ← drain r s pe t
+    return (s, pe, c, h)
+  let (s, pe, c, h) ← poll s pe
+  let fl := s.f.keysArray.qsort (· < ·)
+  if h.isEmpty && fl.isEmpty && c != 0 then return c
+  if pe != "" then
+    w.putStr "\n"
+    w.flush
+  let bad := if !h.isEmpty then h.filter s.f.contains else if fl.size == 1 then fl else #[]
+  let mut s := s
+  for i in bad do
+    let some (_, c) := s.f[i]? | continue
+    s := { s with d := s.d.insert i 3, f := s.f.erase i }
+    let (k, sv, sb, _) := s.tal
+    emit o s.n i s.d.size k sv sb ((← IO.monoMsNow) - s.z) c
+    put w (.mkObj [("d", i), ("v", 3)])
+  if h.isEmpty && fl.size > 1 then
+    for i in fl do
+      put w (.mkObj [("u", i)])
+      s := { s with u := s.u.insert i }
+  if s.z != 0 && s.d.size == s.n then
+    tot o s.t s.tal
+    return 0
+  if s.d.size + s.u.size == m then
+    throw <| IO.userError "the worker made no progress"
+  sup o p r w a { s with f := {} } pe
+
+def supervise (o : Opts) (a : Array String) : IO UInt32 := do
+  let (r, p) ← IO.FS.createTempFile
+  let w ← IO.FS.Handle.mk p .append
+  try sup o p.toString r w a {} ""
+  finally discard (IO.FS.removeFile p).toBaseIO
 
 def lakeBuild (m : String) : IO (UInt32 × String) := do
   let r ← IO.Process.output { cmd := "lake", args := #["build", m] }
@@ -814,7 +927,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
   let lay : Array Lay := #[{ m := t, s := ⟨0⟩, h := ⟨0⟩, f := ic.fileMap }]
   try
-    drive o tag 1 orig lay sites fun (_, _, p, q, r) => do
+    drive o tag 1 orig lay sites none fun (_, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       IO.FS.writeFile path msrc
       let some (m, log) ← buildAll ord | return .survived
@@ -826,9 +939,10 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     IO.FS.writeFile path raw
     discard <| buildAll ord
 
-unsafe def main (args : List String) : IO Unit := do
-  Lean.enableInitializersExecution
-  let o := parseArgs args {}
+unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
+  let jr ← jf.mapM fun p => do
+    let (s, _) ← drain (← IO.FS.Handle.mk p .read) {} "" 0
+    return (← IO.FS.Handle.mk p .append, s)
   let files := o.files
   if files.isEmpty then
     throw <| IO.userError
@@ -897,7 +1011,7 @@ unsafe def main (args : List String) : IO Unit := do
   let rcs ← resolvers src fin.commandState.env sn cmds
   let all := siteList o src cmds fEnd rcs
   let (sites, tag) := pick o all
-  if o.verbose then say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
+  if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
   if all.isEmpty then noSites
   if !aligned sn fin.commands then
     throw <| IO.userError "baseline commands do not line up with their states"
@@ -915,7 +1029,11 @@ unsafe def main (args : List String) : IO Unit := do
       let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
       let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
       if fs.commands.size == i + 1 then .stillborn w else .killed w
-  drive o tag jobs src lay sites fun (_, _, p, q, r) => do
+  let jn ← jr.mapM fun (h, s) => do
+    let z ← if s.z == 0 then IO.monoMsNow else pure s.z
+    put h (.mkObj [("b", baseMs), ("t", tag), ("n", sites.size), ("z", z)])
+    return (h, { s with z })
+  drive o tag jobs src lay sites jn fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let i := ix p
@@ -935,3 +1053,28 @@ unsafe def main (args : List String) : IO Unit := do
         let (_, s') ← step ic2 s false
         if s'.commandState.messages.hasErrors then return vd s'
     return .survived
+
+unsafe def main (args : List String) : IO Unit := do
+  Lean.enableInitializersExecution
+  let o := parseArgs args {}
+  let jf ← if o.disk then pure none else IO.getEnv "MUTATE_J"
+  if !o.disk && jf.isNone then
+    if let some a ← argv then
+      let c ← supervise o a
+      if c != 0 then IO.Process.exit c.toUInt8
+      return
+  let some p := jf | run o none
+  -- the supervisor never writes to our stdin: it reads EOF exactly when the supervisor is gone,
+  -- even killed, and then nothing may be left running (a mutant can hold every thread forever).
+  -- `exit` flushes every stdio stream and would wait for the reader's lock: wake the reader first
+  discard <| IO.asTask (prio := .dedicated) do
+    if (← (← IO.getStdin).getLine) == "" then
+      discard (IO.FS.removeFile p).toBaseIO
+      (IO.Process.exit 1 : IO Unit)
+  let r ← (run o jf).toBaseIO
+  if let .error e := r then discard (IO.eprintln s!"uncaught exception: {e}").toBaseIO
+  discard <| (do
+    let k ← IO.FS.Handle.mk "/proc/self/fd/0" .write
+    k.putStr "\n"
+    k.flush : IO Unit).toBaseIO
+  IO.Process.exit (if r.toBool then 0 else 1)
