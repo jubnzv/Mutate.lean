@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 r=$1; p=$2; shift 2
-h=$(cd "$(dirname "$0")" && pwd)
+h=$(cd "$(dirname "$0")/.." && pwd)
 d=$HOME/.cache/mutate-bench
 mkdir -p "$d"
 git -C "$h" show "$r:Mutate.lean" > "$d/a.lean"
