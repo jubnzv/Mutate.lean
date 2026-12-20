@@ -161,13 +161,32 @@ partial def parseAll (ic : InputContext) (pm : ParserModuleContext)
   let (c, st', ms') := parseCommand ic pm st ms
   if c.isOfKind ``Lean.Parser.Command.eoi then acc else parseAll ic pm st' ms' (acc.push c)
 
-def whoAt (nm : String) (cmds : Array Syntax) (ep : String.Pos.Raw) : String := Id.run do
-  for c in cmds do
-    if let (some a, some b) := (c.getPos?, c.getTailPos?) then
-      if a ≤ ep && ep ≤ b then
-        let tag := if cName c == nm then "stillborn" else "killed"
-        return tag ++ "  " ++ cName c
-  return "killed  ?"
+def spanAt (cmds : Array Syntax) (x : String.Pos.Raw) : Option Nat :=
+  cmds.findIdx? fun c => match c.getPos?, c.getTailPos? with
+    | some a, some b => a ≤ x && x ≤ b
+    | _, _ => false
+
+def named (c : Syntax) (loc : String) : String :=
+  let n := cName c
+  if n == "?" then loc else n
+
+-- `p` is the mutation site, `e` the first error, both in the original text
+def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : String) : String :=
+  match spanAt cmds e with
+  | some k => (if spanAt cmds p == some k then "stillborn" else "killed") ++ "  " ++ named cmds[k]! loc
+  | none => "killed  " ++ loc
+
+-- where a position of the mutated text sat in the original, `[p, q)` having become `r`
+def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Pos.Raw :=
+  if e.byteIdx < p.byteIdx then e
+  else if e.byteIdx < p.byteIdx + r.utf8ByteSize then p
+  else ⟨e.byteIdx + q.byteIdx - p.byteIdx - r.utf8ByteSize⟩
+
+-- `lay`: per spliced module, where its body starts in the splice and on which line of its own file
+def locate (lay : Array (String × String.Pos.Raw × Nat)) (fm : FileMap) (o : String.Pos.Raw) : String :=
+  match lay.findRev? (·.2.1 ≤ o) with
+  | some (m, s, l) => s!"{m}:{l + (fm.toPosition o).line - (fm.toPosition s).line}"
+  | none => "?"
 
 def modOf (p : String) : String :=
   ((p.replace "./" "").replace ".lean" "").replace "/" "."
@@ -624,21 +643,22 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
   let pm : ParserModuleContext := { env := env, options := {} }
-  let (sites, tag) := pick o (siteList o orig (parseAll ic pm mpst ms #[]) orig.rawEndPos)
+  let cmds := parseAll ic pm mpst ms #[]
+  let (sites, tag) := pick o (siteList o orig cmds orig.rawEndPos)
   if sites.isEmpty then noSites
   if o.verbose then
     IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
     IO.println s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
     (← IO.getStdout).flush
   try
-    drive o.verbose tag 1 sites fun (nm, _, p, q, r) => do
+    drive o.verbose tag 1 sites fun (_, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       IO.FS.writeFile path msrc
       let some (m, log) ← buildAll ord | return none
       let some ps := errPos log | return some s!"crashed  {m}"
       if m != t then return some s!"killed  {m}:{ps.line}"
-      let ic2 := Parser.mkInputContext msrc path
-      return some (whoAt nm (parseAll ic2 pm mpst {} #[]) (ic2.fileMap.ofPosition ps))
+      let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
+      return some (whoAt cmds p e (locate #[(t, ⟨0⟩, 1)] ic.fileMap e))
   finally
     IO.FS.writeFile path orig
     discard <| buildAll ord
@@ -671,12 +691,13 @@ unsafe def main (args : List String) : IO Unit := do
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
     return
   let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
-  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import))) fun a m => do
+  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import × Nat))) fun a m => do
     let p := modPath m
-    let (h, _, _) ← Parser.parseHeader (Parser.mkInputContext (← IO.FS.readFile p) p)
-    return a.push (!h.raw[0].isNone, headerToImports h)
+    let c := Parser.mkInputContext (← IO.FS.readFile p) p
+    let (h, _, _) ← Parser.parseHeader c
+    return a.push (!h.raw[0].isNone, headerToImports h, (c.fileMap.toPosition (h.raw.getTailPos?.getD ⟨0⟩)).line)
   let isMod := hs.all (·.1)
-  let ls := hs.foldl (fun a h => h.2.foldl (fun a i =>
+  let ls := hs.foldl (fun a h => h.2.1.foldl (fun a i =>
     if i.module == `Init || inSet.contains i.module.toString then a else
     let l := (if isMod && i.isExported then "public " else "") ++ (if isMod && i.isMeta then "meta " else "") ++
       "import " ++ (if isMod && i.importAll then "all " else "") ++ i.module.toString ++ "\n"
@@ -685,6 +706,9 @@ unsafe def main (args : List String) : IO Unit := do
   let tBody := bodyOf t
   let src := header ++ tBody ++ String.join ((ord.drop 1).map fun m => "\n" ++ bodyOf m)
   let fEnd := (header ++ tBody).rawEndPos
+  let l0 (m : String) : Nat := (((inSet.zip (hs.toList.map (·.2.2))).find? (·.1 == m)).map (·.2)).getD 1
+  let (lay, _) := ord.foldl (fun (a, s) m => (a.push (m, ⟨s⟩, l0 m), s + (bodyOf m).utf8ByteSize + 1))
+    ((#[] : Array (String × String.Pos.Raw × Nat)), header.utf8ByteSize)
   let name := files.head!
   let ic := Parser.mkInputContext src name
   let (hdr, mpst, ms) ← Parser.parseHeader ic
@@ -720,26 +744,32 @@ unsafe def main (args : List String) : IO Unit := do
   if verbose then
     IO.println s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n"
     (← IO.getStdout).flush
-  let verdict (i : Nat) (fs : Frontend.State) : Option String :=
+  let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
+      (fs : Frontend.State) : Option String :=
     if !fs.commandState.messages.hasErrors then none
-    else some ((if fs.commands.size == i + 1 then "stillborn" else "killed") ++ "  " ++
-      (fs.commands.back?.map cName).getD "?")
+    else
+      let loc := match fs.commandState.messages.toList.find? (·.severity == .error) with
+        | some m => locate lay ic.fileMap (unshift p q r (ic2.fileMap.ofPosition m.pos))
+        | none => "?"
+      some ((if fs.commands.size == i + 1 then "stillborn" else "killed") ++ "  " ++
+        (fs.commands.back?.map (named · loc)).getD loc)
   drive verbose tag jobs sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let i := ix p
+    let vd := verdict i ic2 p q r
     -- past `#exit`: never elaborated, so nothing can kill it
     if i + 1 ≥ sn.size then return none
     let some st := sn[i]? | return some "crashed  ?"
     let (fs, sts) ← defer ic2 (lz.setIfInBounds i false) i st #[]
-    if fs.commandState.messages.hasErrors then return verdict i fs
+    if fs.commandState.messages.hasErrors then return vd fs
     -- a mutant that splits into other commands makes the deferral map meaningless
-    if fs.commands.size != fin.commands.size then return verdict i (← runFrom ic2 st)
+    if fs.commands.size != fin.commands.size then return vd (← runFrom ic2 st)
     let t := ts.getD i #[]
     let ord := ((sts.mapIdx fun k (j, _) => (tm.getD j 0, k, j)).filter (t.getD ·.2.2 true)).qsort
       (·.1 < ·.1)
     for (_, k, _) in ord do
       if let some (_, s) := sts[k]? then
         let (_, s') ← step ic2 s false
-        if s'.commandState.messages.hasErrors then return verdict i s'
+        if s'.commandState.messages.hasErrors then return vd s'
     return none
