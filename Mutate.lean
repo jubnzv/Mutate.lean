@@ -295,6 +295,7 @@ structure Opts where
   shardI : Nat := 0
   shardN : Nat := 0
   disk : Bool := false
+  json : Bool := false
   files : List String := []
 
 -- "I/N": shard I of N. 0/1 means "everything", i.e. the same as not sharding.
@@ -309,6 +310,7 @@ partial def parseArgs (as : List String) (o : Opts) : Opts :=
   | a :: t =>
     if a == "-v" || a == "--verbose" then parseArgs t { o with verbose := true }
     else if a == "--disk" then parseArgs t { o with disk := true }
+    else if a == "--json" then parseArgs t { o with json := true }
     else if a.startsWith "--include-def=" then parseArgs t { o with incl := o.incl ++ splitPats (a.drop 14).toString }
     else if a.startsWith "--exclude-def=" then parseArgs t { o with excl := o.excl ++ splitPats (a.drop 14).toString }
     else if a == "--include-def" then
@@ -653,10 +655,36 @@ def oneLine (s : String) : String := Id.run do
       w := ""
   return o ++ f w
 
+def W.js (w : W) : Json :=
+  if w.n.isNone && w.m.isNone then .null
+  else .mkObj [("name", toJson w.n), ("file", toJson (w.m.map modPath)), ("line", toJson w.l)]
+
+def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
+  let (nm, op, p, q, r) := s
+  let a := locate lay p
+  let b := locate lay q
+  let (t, w) := match v with
+    | .killed w => ("killed", w.js)
+    | .survived => ("survived", .null)
+    | .stillborn _ => ("stillborn", .null)
+    | .crashed w => ("crashed", w.js)
+  .mkObj [("file", toJson (a.map (modPath ·.1))),
+    ("line", toJson (a.map (·.2.line))), ("col", toJson (a.map (·.2.column))),
+    ("endLine", toJson (b.map (·.2.line))), ("endCol", toJson (b.map (·.2.column))),
+    ("def", if nm == "?" then .null else nm), ("op", op),
+    ("old", String.Pos.Raw.extract src p q), ("new", r), ("verdict", t), ("killer", w)]
+
+-- everything but the verdicts: with `--json` stdout is for records only
+def say (o : Opts) (s : String) : IO Unit := do
+  let h ← if o.json then IO.getStderr else IO.getStdout
+  h.putStr s
+  h.flush
+
 -- `w` workers pull sites off a shared counter, so lines come out as mutants finish and `[i/n]`
 -- is the site, not the arrival order. Every line is flushed so redirected output is live, and
 -- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
-def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
+-- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
+def drive (o : Opts) (tag : String) (w : Nat) (src : String) (lay : Array Lay) (sites : Array Site)
     (judge : Site → IO V) : IO Unit := do
   let n := sites.size
   let next ← IO.mkRef 0
@@ -681,20 +709,21 @@ def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
         | .survived => s!"{nm}  -> {oneLine r}  survived"
         | .stillborn w => s!"{nm}  {oneLine r}  stillborn  {w.str}"
         | .crashed w => s!"{nm}  {oneLine r}  crashed  {w.str}"
-      let mut out := if verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
-      if verbose && (d % 25 == 0 || d == n) then
+      let mut out := if o.json then "" else if o.verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
+      if o.verbose && (d % 25 == 0 || d == n) then
         let el := (← IO.monoMsNow) - tStart
         out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
-      IO.print out
-      (← IO.getStdout).flush
+      if o.json then
+        IO.print ("\n" ++ (row src lay s v).compress ++ "\n")
+        (← IO.getStdout).flush
+      say o out
   if w ≤ 1 then work
   else
     let ts ← (List.range w).mapM fun _ => IO.asTask (prio := .dedicated) work
     for t in ts do IO.ofExcept (← IO.wait t)
   let (k, sv, sb, cr) ← tal.get
   let crashed := if cr > 0 then s!"  crashed={cr}" else ""
-  IO.println s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}"
-  (← IO.getStdout).flush
+  say o s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}\n"
 
 def lakeBuild (m : String) : IO (UInt32 × String) := do
   let r ← IO.Process.output { cmd := "lake", args := #["build", m] }
@@ -744,12 +773,11 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let (sites, tag) := pick o (siteList o orig cmds orig.rawEndPos rcs)
   if sites.isEmpty then noSites
   if o.verbose then
-    IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
-    IO.println s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n"
-    (← IO.getStdout).flush
+    say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
+    say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
   let lay : Array Lay := #[{ m := t, s := ⟨0⟩, h := ⟨0⟩, f := ic.fileMap }]
   try
-    drive o.verbose tag 1 sites fun (_, _, p, q, r) => do
+    drive o tag 1 orig lay sites fun (_, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       IO.FS.writeFile path msrc
       let some (m, log) ← buildAll ord | return .survived
@@ -764,11 +792,10 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
   let o := parseArgs args {}
-  let verbose := o.verbose
   let files := o.files
   if files.isEmpty then
     throw <| IO.userError
-      "usage: Mutate.lean [-v] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
+      "usage: Mutate.lean [-v] [--json] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
   -- Validate only the files named on the command line
   if o.shardN > 0 && o.shardI >= o.shardN then
     throw <| IO.userError s!"bad --shard {o.shardI}/{o.shardN}: shard index must be < shard count"
@@ -832,18 +859,15 @@ unsafe def main (args : List String) : IO Unit := do
     throw <| IO.userError "refusing to run: fix the baseline first"
   let rcs ← resolvers src fin.commandState.env sn cmds
   let (sites, tag) := pick o (siteList o src cmds fEnd rcs)
-  if verbose then IO.println s!"{sites.size} AST sites in def bodies{tag}\n"
+  if o.verbose then say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
   if sites.isEmpty then noSites
-  (← IO.getStdout).flush
   let d := deps sn fin.commandState.env
   let lz ← lazies ic sn fin d
   let ix := ixOf sn
   let mut ts : Std.HashMap Nat (Array Bool) := {}
   for (_, _, p, _, _) in sites do
     if !ts.contains (ix p) then ts := ts.insert (ix p) (tests d (ix p))
-  if verbose then
-    IO.println s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n"
-    (← IO.getStdout).flush
+  if o.verbose then say o s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n\n"
   let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
       (fs : Frontend.State) : V :=
     if !fs.commandState.messages.hasErrors then .survived
@@ -851,7 +875,7 @@ unsafe def main (args : List String) : IO Unit := do
       let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
       let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
       if fs.commands.size == i + 1 then .stillborn w else .killed w
-  drive verbose tag jobs sites fun (_, _, p, q, r) => do
+  drive o tag jobs src lay sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let i := ix p
