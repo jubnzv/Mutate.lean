@@ -165,14 +165,30 @@ def spanAt (cmds : Array Syntax) (x : String.Pos.Raw) : Option Nat :=
     | some a, some b => a ≤ x && x ≤ b
     | _, _ => false
 
-def named (c : Syntax) (loc : String) : String :=
-  let n := cName c
+partial def mutBlock (c : Syntax) : Option Syntax :=
+  if c.isOfKind ``Lean.Parser.Command.in then mutBlock (c.getArg 2)
+  else if c.isOfKind ``Lean.Parser.Command.mutual then some c
+  else none
+
+-- the declarations a command declares: the members of a `mutual` block, else the command itself
+def members (c : Syntax) : Array Syntax :=
+  match mutBlock c with
+  | some m => (m.getArg 1).getArgs
+  | none => #[c]
+
+-- the member containing `x`; a position outside every member stays with the whole command
+def memberAt (c : Syntax) (x : String.Pos.Raw) : Syntax :=
+  let ms := members c
+  (spanAt ms x).elim c fun k => ms[k]!
+
+def named (c : Syntax) (x : String.Pos.Raw) (loc : String) : String :=
+  let n := cName (memberAt c x)
   if n == "?" then loc else n
 
 -- `p` is the mutation site, `e` the first error, both in the original text
 def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : String) : String :=
   match spanAt cmds e with
-  | some k => (if spanAt cmds p == some k then "stillborn" else "killed") ++ "  " ++ named cmds[k]! loc
+  | some k => (if spanAt cmds p == some k then "stillborn" else "killed") ++ "  " ++ named cmds[k]! e loc
   | none => "killed  " ++ loc
 
 -- where a position of the mutated text sat in the original, `[p, q)` having become `r`
@@ -374,11 +390,16 @@ def ixOf (sn : Array Frontend.State) (p : String.Pos.Raw) : Nat :=
 partial def inPre (c : Syntax) : Array Syntax :=
   if c.isOfKind ``Lean.Parser.Command.in then #[c.getArg 0] ++ inPre (c.getArg 2) else #[]
 
--- a namespaced declaration is elaborated inside that namespace
+-- a namespaced declaration is elaborated inside that namespace, a `mutual` block inside the
+-- namespace its declarations share (none if they differ)
 def declNs (c : Syntax) : Name :=
-  match c.find? (·.isOfKind ``Lean.Parser.Command.declId) with
-  | some d => if (`_root_).isPrefixOf (d.getArg 0).getId then .anonymous else (d.getArg 0).getId.getPrefix
-  | none => .anonymous
+  let one (d : Syntax) : Name :=
+    match d.find? (·.isOfKind ``Lean.Parser.Command.declId) with
+    | some i => if (`_root_).isPrefixOf (i.getArg 0).getId then .anonymous else (i.getArg 0).getId.getPrefix
+    | none => .anonymous
+  match mutBlock c with
+  | some m => findCommonPrefix (((m.getArg 1).getArgs.filter (·.isOfKind ``Lean.Parser.Command.declaration)).toList.map one)
+  | none => one c
 
 -- `open X in` is no part of the scope before the command: its prefixes are elaborated from that
 -- state as a tiny input of their own
@@ -568,15 +589,18 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
   let mut sites := #[]
   for i in [0:cmds.size] do
     let c := cmds[i]!
-    if isDef c && !isSpec c && keepDef o (cName c) then
+    if isDef c && !isSpec c then
       if let some cp := c.getPos? then
         if cp ≤ fEnd then
           let r := rcs.getD i fun _ => false
-          for b in bodies c do
-            for s in collect src r b do
-              if keepOp o s.1 then sites := sites.push (cName c, s)
-            for s in bodyVals src b do
-              if keepOp o s.1 then sites := sites.push (cName c, s)
+          for m in members c do
+            let nm := cName m
+            if keepDef o nm then
+              for b in bodies m do
+                for s in collect src r b do
+                  if keepOp o s.1 then sites := sites.push (nm, s)
+                for s in bodyVals src b do
+                  if keepOp o s.1 then sites := sites.push (nm, s)
   return sites
 
 def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
@@ -801,11 +825,11 @@ unsafe def main (args : List String) : IO Unit := do
       (fs : Frontend.State) : Option String :=
     if !fs.commandState.messages.hasErrors then none
     else
-      let loc := match fs.commandState.messages.toList.find? (·.severity == .error) with
-        | some m => locate lay ic.fileMap (unshift p q r (ic2.fileMap.ofPosition m.pos))
-        | none => "?"
+      let m := fs.commandState.messages.toList.find? (·.severity == .error)
+      let x := (m.map (ic2.fileMap.ofPosition ·.pos)).getD ⟨0⟩
+      let loc := if m.isSome then locate lay ic.fileMap (unshift p q r x) else "?"
       some ((if fs.commands.size == i + 1 then "stillborn" else "killed") ++ "  " ++
-        (fs.commands.back?.map (named · loc)).getD loc)
+        (fs.commands.back?.map (named · x loc)).getD loc)
   drive verbose tag jobs sites fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
