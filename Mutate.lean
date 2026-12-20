@@ -531,6 +531,17 @@ def noSites : IO Unit :=
 
 def jobs : Nat := 4
 
+def oneLine (s : String) : String := Id.run do
+  let f (w : String) := if w.any (fun c => c == '\n' || c == '\r') then " " else w
+  let mut o := ""
+  let mut w := ""
+  for c in s.toList do
+    if c.isWhitespace then w := w.push c
+    else
+      o := (o ++ f w).push c
+      w := ""
+  return o ++ f w
+
 -- `judge` returns `none` for a survivor. `w` workers pull sites off a shared counter, so lines
 -- come out as mutants finish and `[i/n]` is the site, not the arrival order. Every line is
 -- flushed so redirected output is live, and verbose mode prints a measured ETA: a long run is
@@ -557,8 +568,8 @@ def drive (verbose : Bool) (tag : String) (w : Nat) (sites : Array Site)
         (t, t)
       let d := k + sv + sb + cr
       let line := match v with
-        | some v => s!"{nm}  {r}  {v}"
-        | none => s!"{nm}  -> {r}  survived"
+        | some v => s!"{nm}  {oneLine r}  {v}"
+        | none => s!"{nm}  -> {oneLine r}  survived"
       let mut out := if verbose then s!"[{i + 1}/{n}] {line}\n" else s!"  {line}\n"
       if verbose && (d % 25 == 0 || d == n) then
         let el := (← IO.monoMsNow) - tStart
