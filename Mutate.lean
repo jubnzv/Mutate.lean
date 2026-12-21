@@ -166,11 +166,6 @@ def cName (c : Syntax) : String :=
   match c.find? (·.isOfKind ``Lean.Parser.Command.declId) with
   | some d => (d.getArg 0).getId.toString | none => "?"
 
-partial def parseAll (ic : InputContext) (pm : ParserModuleContext)
-    (st : ModuleParserState) (ms : MessageLog) (acc : Array Syntax) : Array Syntax :=
-  let (c, st', ms') := parseCommand ic pm st ms
-  if c.isOfKind ``Lean.Parser.Command.eoi then acc else parseAll ic pm st' ms' (acc.push c)
-
 def spanAt (cmds : Array Syntax) (x : String.Pos.Raw) : Option Nat :=
   cmds.findIdx? fun c => match c.getPos?, c.getTailPos? with
     | some a, some b => a ≤ x && x ≤ b
@@ -418,23 +413,24 @@ def step (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State) (z :
 -- the state before every command, then the final one, and what each command cost: a mutant forks
 -- from the state before its own command, the prefix it shares with the baseline is never
 -- elaborated twice. Stops at the first error: the frontend keeps messages per command, the final
--- state alone says nothing about the ones before it. A state is kept as it was before its command,
--- `step` puts it in the right module when the command runs.
-partial def trail (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State)
+-- state alone says nothing about the ones before it. With `c` it runs on to the end of the input, so
+-- that every command gets parsed. A state is kept as it was before its command, `step` puts it in the
+-- right module when the command runs.
+partial def trail (c : Bool) (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State)
     (sn : Array Frontend.State) (tm : Array Nat) : IO (Array Frontend.State × Array Nat) := do
   let t ← IO.monoMsNow
   let (done, s) ← step lay ic st false
   let tm := tm.push ((← IO.monoMsNow) - t)
-  if done || s.commandState.messages.hasErrors then return ((sn.push st).push s, tm)
-  trail lay ic s (sn.push st) tm
+  if done || (!c && s.commandState.messages.hasErrors) then return ((sn.push st).push s, tm)
+  trail c lay ic s (sn.push st) tm
 
 def opts0 (fast : Bool) : Options :=
   if fast then ({} : Options).setBool `linter.all false else {}
 
 def boot (ic : Parser.InputContext) (env : Environment) (mpst : ModuleParserState) (fast : Bool)
-    (lay : Array Lay := #[]) : IO (Array Frontend.State × Array Nat) :=
+    (lay : Array Lay := #[]) (c : Bool := false) : IO (Array Frontend.State × Array Nat) :=
   let cs := Command.mkState env {} (opts0 fast)
-  trail lay ic { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
+  trail c lay ic { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
 
 -- the command containing `p`: its index in `sn`, the state before every command
 def ixOf (sn : Array Frontend.State) (p : String.Pos.Raw) : Nat :=
@@ -998,11 +994,9 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   if ms.hasErrors then
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
-  let pm : ParserModuleContext := { env := env, options := {} }
-  let cmds := parseAll ic pm mpst ms #[]
-  if (siteList o orig cmds orig.rawEndPos #[]).isEmpty then noSites
-  let (sn, _) ← boot ic env mpst true
+  let (sn, _) ← boot ic env mpst true (c := true)
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
+  let cmds := fin.commands
   let rcs ← resolvers orig fin.commandState.env sn cmds
   let all := siteList o orig cmds orig.rawEndPos rcs
   if all.isEmpty then noSites
@@ -1090,9 +1084,6 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if ms.hasErrors then
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
-  let pm : ParserModuleContext := { env := env, options := {} }
-  let cmds := parseAll ic pm mpst ms #[]
-  if (siteList o src cmds fEnd #[]).isEmpty then noSites
   let t0 ← IO.monoMsNow
   let (sn, tm) ← boot ic env mpst fast sl
   let baseMs := (← IO.monoMsNow) - t0
@@ -1104,11 +1095,12 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
         let l := locate lay (ic.fileMap.ofPosition m.pos)
         IO.eprintln (← (l.elim m fun (f, q) => { m with fileName := modPath f, pos := q }).toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
+  let cmds := fin.commands
   let rcs ← resolvers src fin.commandState.env sn cmds sl
   let all := siteList o src cmds fEnd rcs
+  if all.isEmpty then noSites
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
-  if all.isEmpty then noSites
   if !aligned sn fin.commands then
     throw <| IO.userError "baseline commands do not line up with their states"
   let d := deps sn fin.commandState.env fin.commands
@@ -1135,8 +1127,6 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let l2 := moved sl p q r
     let i := ix p
     let vd := verdict i ic2 p q r
-    -- past `#exit`: never elaborated, so nothing can kill it
-    if i + 1 ≥ sn.size then return .survived
     let some st := sn[i]? | return .crashed {}
     let (fs, sts) ← defer l2 ic2 (lz.setIfInBounds i false) i st #[]
     if fs.commandState.messages.hasErrors then return vd fs
