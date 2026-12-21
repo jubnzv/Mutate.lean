@@ -507,6 +507,11 @@ partial def audit (lay : Array Lay) (ic : Parser.InputContext) (lz : Array Bool)
   let bad := if s.commandState.messages.hasErrors then bad.push i else bad
   if done then return bad else audit lay ic lz (i + 1) s bad
 
+partial def wantsFail : Syntax → Bool
+  | .atom _ v => v == "fail_if_success" || v == "success_if_fail_with_msg"
+  | .node _ _ a => a.any wantsFail
+  | _ => false
+
 partial def idents (s : Syntax) : Array Name :=
   if s.isIdent then #[s.getId] else s.getArgs.flatMap idents
 
@@ -532,7 +537,8 @@ def elabTime (env : Environment) (ci : ConstantInfo) : Bool :=
 -- meaning -- a theorem only through its statement, its proof is invisible to whoever uses it,
 -- except for the theorems in `tv`: a definition mentions them in its value and may compute
 -- through the proof. `et`: see `elabTime`. `wr`: for a name component, the commands writing an
--- identifier that has it -- all that a branch tried and dropped leaves behind.
+-- identifier that has it -- all that a branch tried and dropped leaves behind. `nf`: the commands
+-- that write a tactic passing only when another fails -- what that one tried is written nowhere.
 structure Deps where
   own : Std.HashMap Name Nat
   added : Array (Array Name)
@@ -542,6 +548,7 @@ structure Deps where
   et : Std.HashSet Name
   tv : Std.HashSet Name
   wr : Std.HashMap Name (Array Nat)
+  nf : Array Nat
 
 def deps (sn : Array Frontend.State) (env : Environment) (cm : Array Syntax) : Deps := Id.run do
   let cs := env.constants.map₂.toList
@@ -583,7 +590,7 @@ def deps (sn : Array Frontend.State) (env : Environment) (cm : Array Syntax) : D
         wr := wr.alter c fun
           | some a => some (if a.back? == some j then a else a.push j)
           | none => some #[j]
-  return { own, added, rev, full, use, et, tv, wr }
+  return { own, added, rev, full, use, et, tv, wr, nf := (Array.range cm.size).filter (wantsFail cm[·]!) }
 
 def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet Name := Id.run do
   let mut seen : Std.HashSet Name := {}
@@ -602,8 +609,8 @@ def reach (g : Std.HashMap Name (Array Name)) (roots : Array Name) : Std.HashSet
 -- proof term reaches what i defines, or the command writes an identifier that can name it -- some
 -- component of the identifier is the last component of a constant the mutant reaches, as `open`
 -- and field notation shorten names. `example`s leave no constant behind, so they always count, and
--- so does everything after the first command that defines an elaboration-time constant and is
--- reached by the mutant or writes such an identifier.
+-- so does a command in `nf`, and everything after the first command that defines an
+-- elaboration-time constant and is reached by the mutant, writes such an identifier or is in `nf`.
 def tests (d : Deps) (i : Nat) : Array Bool := Id.run do
   let ks := d.added.getD i #[]
   let s := reach d.rev ks
@@ -615,6 +622,9 @@ def tests (d : Deps) (i : Nat) : Array Bool := Id.run do
       if i < j then
         w := w.set! j true
         if (d.added.getD j #[]).any d.et.contains then cut := min cut j
+  for j in d.nf do
+    if j < w.size then w := w.set! j true
+    if (d.added.getD j #[]).any d.et.contains then cut := min cut j
   return d.added.mapIdx fun j ns =>
     j > i && (ks.isEmpty || ns.isEmpty || j > cut || w[j]! ||
       ns.any fun n => s.contains n || (d.full.getD n #[]).any s.contains)
