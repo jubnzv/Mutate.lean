@@ -225,15 +225,38 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
   else if e.byteIdx < p.byteIdx + r.utf8ByteSize then p
   else ⟨e.byteIdx + q.byteIdx - p.byteIdx - r.utf8ByteSize⟩
 
--- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`)
+-- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`), the
+-- options its first command starts with (`o`)
 structure Lay where
   m : String
   s : String.Pos.Raw
   h : String.Pos.Raw
   f : FileMap
+  o : Options := {}
 
 def locate (lay : Array Lay) (o : String.Pos.Raw) : Option (String × Position) :=
   (lay.findRev? (·.s ≤ o)).map fun l => (l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩)
+
+-- the layout of a mutant that replaced `[p, q)` with `r`
+def moved (lay : Array Lay) (p q : String.Pos.Raw) (r : String) : Array Lay :=
+  lay.map fun l =>
+    if q ≤ l.s then { l with s := ⟨l.s.byteIdx + r.utf8ByteSize - (q.byteIdx - p.byteIdx)⟩ } else l
+
+-- A state about to elaborate the first command of a spliced module restarts as that module: its
+-- own private names, no namespace, open declaration, variable or section, the options it began
+-- with, nothing `local` or `scoped` of the modules before it. Every module runs one frame above
+-- the bottom one of each scoped extension, which then holds only what is global.
+-- The numeric component keeps `privateToUserName` from stripping the module off a private name: the
+-- environment refuses two private declarations of one user name, as it would in one module.
+def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
+  let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
+  let n := Name.mkNum l.m.toName 1
+  let cs := st.commandState
+  if cs.env.mainModule == n then return st
+  let env := (← scopedEnvExtensionsRef.get).foldl
+    (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) (cs.env.setMainModule n)
+  return { st with commandState := { cs with
+    env, scopes := [{ header := "", opts := l.o }], maxRecDepth := maxRecDepth.get l.o } }
 
 def modOf (p : String) : String :=
   ((p.replace "./" "").replace ".lean" "").replace "/" "."
@@ -379,43 +402,39 @@ def sampleSites {α : Type} (n seed : Nat) (a : Array α) : Array α := Id.run d
 def keepOp (o : Opts) (tag : String) : Bool :=
   (o.ops.isEmpty || o.ops.contains tag) && !o.noOps.contains tag
 
--- elaborate only until the first error
-partial def processUntilError : Frontend.FrontendM Unit := do
-  let done ← Frontend.processCommand
-  if done then return
-  if (← get).commandState.messages.hasErrors then return
-  processUntilError
-
-def runFrom (ic : Parser.InputContext) (st : Frontend.State) : IO Frontend.State := do
-  let (_, s) ← (processUntilError.run { inputCtx := ic }).run st
-  return s
-
 def sorried (st : Frontend.State) (b : Bool) : Frontend.State :=
   match st.commandState.scopes with
   | h :: t => { st with commandState.scopes := { h with opts := h.opts.setBool `debug.byAsSorry b } :: t }
   | [] => st
 
--- one command; `z` replaces its tactic proofs of propositions with sorry
-def step (ic : Parser.InputContext) (st : Frontend.State) (z : Bool) : IO (Bool × Frontend.State) := do
+-- one command, elaborated in the module `lay` puts it in; `z` replaces its tactic proofs of
+-- propositions with sorry
+def step (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State) (z : Bool) :
+    IO (Bool × Frontend.State) := do
+  let st ← enter lay st
   let (done, s) ← (Frontend.processCommand.run { inputCtx := ic }).run (if z then sorried st true else st)
   return (done, if z then sorried s false else s)
 
 -- the state before every command, then the final one, and what each command cost: a mutant forks
 -- from the state before its own command, the prefix it shares with the baseline is never
 -- elaborated twice. Stops at the first error: the frontend keeps messages per command, the final
--- state alone says nothing about the ones before it.
-partial def trail (ic : Parser.InputContext) (st : Frontend.State) (sn : Array Frontend.State)
-    (tm : Array Nat) : IO (Array Frontend.State × Array Nat) := do
+-- state alone says nothing about the ones before it. A state is kept as it was before its command,
+-- `step` puts it in the right module when the command runs.
+partial def trail (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State)
+    (sn : Array Frontend.State) (tm : Array Nat) : IO (Array Frontend.State × Array Nat) := do
   let t ← IO.monoMsNow
-  let (done, s) ← step ic st false
+  let (done, s) ← step lay ic st false
   let tm := tm.push ((← IO.monoMsNow) - t)
   if done || s.commandState.messages.hasErrors then return ((sn.push st).push s, tm)
-  trail ic s (sn.push st) tm
+  trail lay ic s (sn.push st) tm
 
-def boot (ic : Parser.InputContext) (env : Environment) (mpst : ModuleParserState) (fast : Bool) :
-    IO (Array Frontend.State × Array Nat) :=
-  let cs := Command.mkState env {} (if fast then ({} : Options).setBool `linter.all false else {})
-  trail ic { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
+def opts0 (fast : Bool) : Options :=
+  if fast then ({} : Options).setBool `linter.all false else {}
+
+def boot (ic : Parser.InputContext) (env : Environment) (mpst : ModuleParserState) (fast : Bool)
+    (lay : Array Lay := #[]) : IO (Array Frontend.State × Array Nat) :=
+  let cs := Command.mkState env {} (opts0 fast)
+  trail lay ic { commandState := { cs with infoState.enabled := !fast }, parserState := mpst, cmdPos := mpst.pos } #[] #[]
 
 -- the command containing `p`: its index in `sn`, the state before every command
 def ixOf (sn : Array Frontend.State) (p : String.Pos.Raw) : Nat :=
@@ -451,39 +470,42 @@ def scopeOf (src : String) (st : Frontend.State) (c : Syntax) : IO Command.Scope
   try
     for x in inPre c do
       let some t := ext src x | return plain
-      let (_, s') ← step (Parser.mkInputContext t "<in>") { s with parserState := {}, cmdPos := ⟨0⟩ } false
+      let (_, s') ← step #[] (Parser.mkInputContext t "<in>") { s with parserState := {}, cmdPos := ⟨0⟩ } false
       if s'.commandState.messages.hasErrors then return plain
       s := s'
     return s.commandState.scopes.head!
   catch _ => return plain
 
 -- per command, whether a name written in it resolves to a constant, field accesses excluded
-def resolvers (src : String) (env : Environment) (sn : Array Frontend.State) (cmds : Array Syntax) :
-    IO (Array (Name → Bool)) :=
+def resolvers (src : String) (env : Environment) (sn : Array Frontend.State) (cmds : Array Syntax)
+    (lay : Array Lay := #[]) : IO (Array (Name → Bool)) :=
   cmds.mapM fun c => do
     let some p := c.getPos? | return fun _ => false
     if !isDef c then return fun _ => false
     let some st := sn[ixOf sn p]? | return fun _ => false
+    let st ← enter lay st
     let sc ← scopeOf src st c
     let ns := sc.currNamespace ++ declNs c
+    let env := env.setMainModule st.commandState.env.mainModule
     return fun n => (ResolveName.resolveGlobalName env sc.opts ns sc.openDecls n).any (·.2.isEmpty)
 
 -- from command i to the first error. Commands flagged in `lz` run sorried, and the state before
 -- each of them is kept so its proof can be run for real later, alone.
-partial def defer (ic : Parser.InputContext) (lz : Array Bool) (i : Nat) (st : Frontend.State)
-    (acc : Array (Nat × Frontend.State)) : IO (Frontend.State × Array (Nat × Frontend.State)) := do
+partial def defer (lay : Array Lay) (ic : Parser.InputContext) (lz : Array Bool) (i : Nat)
+    (st : Frontend.State) (acc : Array (Nat × Frontend.State)) :
+    IO (Frontend.State × Array (Nat × Frontend.State)) := do
   let z := lz.getD i false
-  let (done, s) ← step ic st z
+  let (done, s) ← step lay ic st z
   let acc := if z then acc.push (i, st) else acc
   if done || s.commandState.messages.hasErrors then return (s, acc)
-  defer ic lz (i + 1) s acc
+  defer lay ic lz (i + 1) s acc
 
 -- the commands that fail when everything in `lz` is sorried
-partial def audit (ic : Parser.InputContext) (lz : Array Bool) (i : Nat) (st : Frontend.State)
-    (bad : Array Nat) : IO (Array Nat) := do
-  let (done, s) ← step ic { st with commandState.messages := {} } (lz.getD i false)
+partial def audit (lay : Array Lay) (ic : Parser.InputContext) (lz : Array Bool) (i : Nat)
+    (st : Frontend.State) (bad : Array Nat) : IO (Array Nat) := do
+  let (done, s) ← step lay ic { st with commandState.messages := {} } (lz.getD i false)
   let bad := if s.commandState.messages.hasErrors then bad.push i else bad
-  if done then return bad else audit ic lz (i + 1) s bad
+  if done then return bad else audit lay ic lz (i + 1) s bad
 
 partial def idents (s : Syntax) : Array Name :=
   if s.isIdent then #[s.getId] else s.getArgs.flatMap idents
@@ -604,8 +626,8 @@ def sufs : List Name → List Name
 -- a proof command is deferred when sorrying it leaves the same statements behind, no definition
 -- computes through its proof, and whatever it stops defining (a `let rec` in the proof) is neither
 -- mentioned nor named later
-def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Frontend.State)
-    (d : Deps) : IO (Array Bool) := do
+def lazies (lay : Array Lay) (ic : Parser.InputContext) (sn : Array Frontend.State)
+    (fin : Frontend.State) (d : Deps) : IO (Array Bool) := do
   let fm := fin.commandState.env.constants.map₂
   let mut last : Std.HashMap Name Nat := {}
   for i in [0:fin.commands.size] do
@@ -615,7 +637,7 @@ def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Fronten
     let mut ok := false
     if let (some st, some nx) := (sn[i]?, sn[i + 1]?) then
       if isProof fin.commands[i]! then
-        let (_, s) ← step ic st true
+        let (_, s) ← step lay ic st true
         let m := s.commandState.env.constants.map₂
         let ns := d.added.getD i #[]
         ok := !s.commandState.messages.hasErrors && s.parserState.pos == nx.parserState.pos &&
@@ -630,7 +652,7 @@ def lazies (ic : Parser.InputContext) (sn : Array Frontend.State) (fin : Fronten
   -- theorems are sorried: keep real whatever it names, with everything their proofs use
   let some st0 := sn[0]? | return lz
   repeat
-    let bad ← audit ic lz 0 st0 #[]
+    let bad ← audit lay ic lz 0 st0 #[]
     if bad.isEmpty then break
     let ids := bad.flatMap fun c => idents fin.commands[c]!
     let rs := d.own.toArray.filterMap fun (n, _) => if ids.any (·.isSuffixOf n) then some n else none
@@ -1042,10 +1064,15 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let tBody := bodyOf t
   let src := header ++ tBody ++ String.join ((ord.drop 1).map fun m => "\n" ++ bodyOf m)
   let fEnd := (header ++ tBody).rawEndPos
+  -- info trees and linters cost time; they go only when nothing can turn a warning into a
+  -- verdict, i.e. the source neither guards messages nor makes warnings errors
+  let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
   let (lay, _) := ord.foldl (fun (a, s) m =>
     let (_, _, _, h, f) := ((inSet.zip hs.toList).find? (·.1 == m)).get!
-    (a.push { m, s := ⟨s⟩, h, f }, s + (bodyOf m).utf8ByteSize + 1))
+    (a.push { m, s := ⟨s⟩, h, f, o := opts0 fast }, s + (bodyOf m).utf8ByteSize + 1))
     ((#[] : Array Lay), header.utf8ByteSize)
+  -- a module that `import all`s a spliced one reaches its private names: only one shared module has them
+  let sl := if hs.any (·.2.1.any fun i => i.importAll && inSet.contains i.module.toString) then #[] else lay
   let name := files.head!
   let ic := Parser.mkInputContext src name
   let (hdr, mpst, ms) ← Parser.parseHeader ic
@@ -1057,18 +1084,17 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let cmds := parseAll ic pm mpst ms #[]
   if (siteList o src cmds fEnd #[]).isEmpty then noSites
   let t0 ← IO.monoMsNow
-  -- info trees and linters cost time; they go only when nothing can turn a warning into a
-  -- verdict, i.e. the source neither guards messages nor makes warnings errors
-  let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
-  let (sn, tm) ← boot ic env mpst fast
+  let (sn, tm) ← boot ic env mpst fast sl
   let baseMs := (← IO.monoMsNow) - t0
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
     IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
     for m in fin.commandState.messages.toList do
-      if m.severity == .error then IO.eprintln (← m.toString)
+      if m.severity == .error then
+        let l := locate lay (ic.fileMap.ofPosition m.pos)
+        IO.eprintln (← (l.elim m fun (f, q) => { m with fileName := modPath f, pos := q }).toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
-  let rcs ← resolvers src fin.commandState.env sn cmds
+  let rcs ← resolvers src fin.commandState.env sn cmds sl
   let all := siteList o src cmds fEnd rcs
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
@@ -1076,7 +1102,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if !aligned sn fin.commands then
     throw <| IO.userError "baseline commands do not line up with their states"
   let d := deps sn fin.commandState.env fin.commands
-  let lz ← lazies ic sn fin d
+  let lz ← lazies sl ic sn fin d
   let ix := ixOf sn
   let mut ts : Std.HashMap Nat (Array Bool) := {}
   for (_, _, p, _, _) in sites do
@@ -1096,21 +1122,22 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   drive o tag jobs src lay sites jn fun (_, _, p, q, r) => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
+    let l2 := moved sl p q r
     let i := ix p
     let vd := verdict i ic2 p q r
     -- past `#exit`: never elaborated, so nothing can kill it
     if i + 1 ≥ sn.size then return .survived
     let some st := sn[i]? | return .crashed {}
-    let (fs, sts) ← defer ic2 (lz.setIfInBounds i false) i st #[]
+    let (fs, sts) ← defer l2 ic2 (lz.setIfInBounds i false) i st #[]
     if fs.commandState.messages.hasErrors then return vd fs
     -- a mutant that splits into other commands makes the deferral map meaningless
-    if fs.commands.size != fin.commands.size then return vd (← runFrom ic2 st)
+    if fs.commands.size != fin.commands.size then return vd (← defer l2 ic2 #[] i st #[]).1
     let t := ts.getD i #[]
     let ord := ((sts.mapIdx fun k (j, _) => (tm.getD j 0, k, j)).filter (t.getD ·.2.2 true)).qsort
       (·.1 < ·.1)
     for (_, k, _) in ord do
       if let some (_, s) := sts[k]? then
-        let (_, s') ← step ic2 s false
+        let (_, s') ← step l2 ic2 s false
         if s'.commandState.messages.hasErrors then return vd s'
     return .survived
 
