@@ -1,4 +1,6 @@
 import Lean
+import Std.Sync.Mutex
+import Std.Internal.UV.Signal
 open Lean Elab Parser Command
 
 def swaps : List (Name × String × List String) :=
@@ -874,9 +876,56 @@ def supervise (o : Opts) (a : Array String) : IO UInt32 := do
   try sup o p.toString r w a {} ""
   finally discard (IO.FS.removeFile p).toBaseIO
 
-def lakeBuild (m : String) : IO (UInt32 × String) := do
-  let r ← IO.Process.output { cmd := "lake", args := #["build", m] }
-  return (r.exitCode, r.stdout ++ r.stderr)
+-- `mu` orders every write of the target and every `lake` spawn against the signal handler, which
+-- exits the process while still holding it: nothing is written or started after the handler ran.
+-- `k` kills the `lake` group in flight, set and cleared under `mu` so it never names a reaped pid
+structure G where
+  mu : Std.BaseMutex
+  k : IO.Ref (Option (IO Unit))
+
+def G.lock (g : G) (a : IO α) : IO α := do
+  g.mu.lock
+  try a finally g.mu.unlock
+
+-- repeating, so that a second signal is swallowed while the first is handled instead of killing
+-- the process before the target is back
+def trap (g : G) (path : String) (raw : String) : IO Unit :=
+  for (n, c) in [((1 : Int32), (129 : UInt8)), (2, 130), (15, 143)] do
+    let s ← Std.Internal.UV.Signal.mk n true
+    discard <| IO.mapTask (prio := .dedicated) (t := (← s.next).result?) fun _ => g.lock do
+      discard (do (← g.k.get).forM id : IO Unit).toBaseIO
+      discard (IO.FS.writeFile path raw).toBaseIO
+      (IO.Process.forceExit c : IO Unit)
+
+-- `e` is the monotonic time past which the group is killed, `setsid` makes `kill` reach the `lean`
+-- that lake started; the output of a killed build is dropped, its readers may never see an EOF
+partial def lakeBuild (g : G) (m : String) (e : Option Nat) : IO (UInt32 × String) := do
+  let c ← g.lock do
+    let c ← IO.Process.spawn
+      { cmd := "lake", args := #["build", m], stdin := .null, stdout := .piped, stderr := .piped,
+        setsid := true }
+    g.k.set (some c.kill)
+    return c
+  let o ← IO.asTask c.stdout.readToEnd .dedicated
+  let r ← IO.asTask c.stderr.readToEnd .dedicated
+  let rec poll : IO (UInt32 × Bool) := do
+    let t ← IO.monoMsNow
+    let d ← g.lock do
+      let d ← match ← c.tryWait with
+        | some x => pure (some (x, false))
+        | none =>
+          if e.any (· < t) then
+            c.kill
+            pure (some (← c.wait, true))
+          else pure none
+      if d.isSome then g.k.set none
+      return d
+    if let some d := d then return d
+    IO.sleep 10
+    poll
+  let (x, k) ← poll
+  if k then return (x, "")
+  return (x, (← IO.ofExcept o.get) ++ (← IO.ofExcept r.get))
 
 -- position of the first `error: <file>:<line>:<col>: ...` in a lake log
 def errPos (log : String) : Option Position :=
@@ -890,23 +939,27 @@ def errPos (log : String) : Option Position :=
       | _ => none
 
 -- one `lake build` per module in import order, stopping at the first failure: lake has no job
--- limit, and a parallel rebuild of a large reverse-import closure can exhaust memory
-def buildAll (ord : List String) : IO (Option (String × String)) := do
+-- limit, and a parallel rebuild of a large reverse-import closure can exhaust memory; `l` ms
+-- is the budget of all of them together
+def buildAll (g : G) (ord : List String) (l : Option Nat) : IO (Option (String × String)) := do
+  let e ← l.mapM fun l => return (← IO.monoMsNow) + l
   for m in ord do
-    let (c, log) ← lakeBuild m
+    let (c, log) ← lakeBuild g m e
     if c != 0 then return some (m, log)
   return none
 
--- every module on the path elaborates against its own imports, unlike the spliced in-process mode
+-- every module on the path elaborates against its own imports, unlike the spliced in-process mode;
+-- the appended declaration makes the first full build rebuild the importers too, which gives the
+-- time limit of a mutant a real rebuild to start from
 unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let path := modPath t
   let raw ← IO.FS.readFile path
   let orig := raw.crlfToLf
-  let t0 ← IO.monoMsNow
-  if let some (m, log) ← buildAll ord then
+  let g : G := { mu := ← Std.BaseMutex.new, k := ← IO.mkRef none }
+  trap g path raw
+  if let some (m, log) ← buildAll g ord none then
     IO.eprintln log
     throw <| IO.userError s!"refusing to run: the baseline does not build ({m})"
-  let baseMs := (← IO.monoMsNow) - t0
   let ic := Parser.mkInputContext orig path
   let (hdr, mpst, ms) ← Parser.parseHeader ic
   let (env, ms) ← processHeader hdr {} ms ic
@@ -924,20 +977,27 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let (sites, tag) := pick o all
   if o.verbose then
     say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
-    say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
   let lay : Array Lay := #[{ m := t, s := ⟨0⟩, h := ⟨0⟩, f := ic.fileMap }]
   try
+    let t0 ← IO.monoMsNow
+    g.lock <| IO.FS.writeFile path (orig ++ s!"\n{if hdr.raw[0].isNone then "" else "public "}def «mutate probe» : Unit := ()\n")
+    if let some (m, log) ← buildAll g ord none then
+      IO.eprintln log
+      throw <| IO.userError s!"refusing to run: the baseline with a declaration appended does not build ({m})"
+    let baseMs := (← IO.monoMsNow) - t0
+    if o.verbose then
+      say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
     drive o tag 1 orig lay sites none fun (_, _, p, q, r) => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
-      IO.FS.writeFile path msrc
-      let some (m, log) ← buildAll ord | return .survived
+      g.lock <| IO.FS.writeFile path msrc
+      let some (m, log) ← buildAll g ord (some (10 * baseMs + 30000)) | return .survived
       let some ps := errPos log | return .crashed { m }
       if m != t then return .killed { m, l := ps.line }
       let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
       return whoAt cmds p e (locate lay e)
   finally
-    IO.FS.writeFile path raw
-    discard <| buildAll ord
+    g.lock <| IO.FS.writeFile path raw
+    discard <| buildAll g ord none
 
 unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let jr ← jf.mapM fun p => do
