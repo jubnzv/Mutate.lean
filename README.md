@@ -1,5 +1,5 @@
 # Mutate.lean
-Mutate.lean is a mutation testing tool for Lean4. It checks that your theorems constrain your `def`s. It mutates `def`/`instance`/`abbrev` bodies, re-elaborates each mutant in-process, and classifies it via the compiler.
+Mutate.lean is a mutation testing tool for Lean4. It checks that your theorems constrain your `def`s. It mutates `def`/`instance`/`abbrev` bodies, re-elaborates each mutant in memory without rebuilding the project, and classifies it via the compiler.
 
 ## Use cases
 1. **Feedback for LLMs writing proofs** – a cheap deterministic gate that forces the model to cover all the structural properties.
