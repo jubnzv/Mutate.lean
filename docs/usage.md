@@ -50,6 +50,8 @@ By default the target and the files after it are spliced into one source under t
 - When one spliced file does `import all` of another spliced file, all of them are elaborated as one module, and names, `open`s and notations leak between them.
 - `#exit` in one file ends the whole splice.
 
+In both modes a def after `#exit` in the target is dead code and is not mutated.
+
 `--disk` has none of these. It writes each mutant over the target file and runs `lake build` on every module between the target and the killers, one module per call in import order, stopping at the first failure.
 - Before the first mutant it builds the path once with `def «mutate probe» : Unit := ()` appended to the target, to measure a full rebuild. A mutant whose build takes more than 10 times that plus 30 s is stopped and reported `crashed`. The run is refused when the probe does not build.
 - A kill outside the target is reported as `<Module>:<line>`. A failed build with no Lean error position is `crashed` (e.g. an OOM-killed `lean`).

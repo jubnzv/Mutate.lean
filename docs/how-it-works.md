@@ -30,4 +30,4 @@ Info trees and linters are off unless the source uses `#guard_msgs` or `warningA
 ## Limitations
 Re-running trusts the baseline proof term and the names a proof writes. It misses a proof that depends on the mutated definition only through something found implicitly in a branch that fails in the baseline and is not under `fail_if_success` (an instance, a `@[simp]` lemma or a coercion inside a failed `first` alternative), a name built at run time in an `elab`, and a definition that computes through a proof more than one theorem deep.
 
-Mutation sites are found by parsing the source with the syntax of the imports only. A def that uses a symbolic token declared in the same file (`notation`, `infix`, `syntax`, `macro`) does not parse there and gets no mutants, and nothing says so.
+Mutation sites are taken from the commands as the baseline elaboration parsed them, each with the syntax declared before it. Under `--disk` the tool still elaborates the target once for that, to the end of the file whatever fails: a command that declares syntax and fails there (it may need an option from the lakefile) leaves the defs that use that syntax without mutants.
