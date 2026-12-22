@@ -322,29 +322,45 @@ partial def gather (m : String) : List String × List Src → IO (List String ×
     for x in i do st ← gather x st
     return st
 
+-- sweeps over `g` until one adds nothing; the order a sweep finds modules in is the order of the splice
 def reachT (g : List Src) (t : String) : List String := Id.run do
   let mut r := [t]
-  for _ in [0:g.length + 1] do
+  let mut h : Std.HashSet String := Std.HashSet.ofList r
+  let mut go := true
+  while go do
+    go := false
     for e in g do
-      if !r.contains e.m && e.i.any (fun i => r.contains i) then r := e.m :: r
+      if !h.contains e.m && e.i.any h.contains then
+        r := e.m :: r
+        h := h.insert e.m
+        go := true
   return r
 
 def topo (g : List Src) (ns : List String) : List String := Id.run do
-  let mut out : List String := []
-  for _ in [0:ns.length + 1] do
+  let n := Std.HashSet.ofList ns
+  let mut out := #[]
+  let mut h : Std.HashSet String := {}
+  let mut go := true
+  while go do
+    go := false
     for e in g do
-      if ns.contains e.m && !out.contains e.m &&
-         (e.i.filter (fun i => ns.contains i)).all (fun i => out.contains i) then
-        out := out ++ [e.m]
-  return out
+      if n.contains e.m && !h.contains e.m && e.i.all (fun i => !n.contains i || h.contains i) then
+        out := out.push e.m
+        h := h.insert e.m
+        go := true
+  return out.toList
 
-def below (g : List Src) (k : String) : List String := Id.run do
-  let mut r := [k]
-  for _ in [0:g.length + 1] do
+def below (g : List Src) (k : String) : Std.HashSet String := Id.run do
+  let mut r := Std.HashSet.ofList [k]
+  let mut go := true
+  while go do
+    go := false
     for e in g do
       if r.contains e.m then
         for i in e.i do
-          if !r.contains i then r := i :: r
+          if !r.contains i then
+            r := r.insert i
+            go := true
   return r
 
 -- killer by killer, shortest path first: a mutant dies at its cheapest killer before the
