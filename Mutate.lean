@@ -243,6 +243,9 @@ def W.str : W → String
 def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option (String × Position)) : W :=
   { n := (c.map fun c => cName (memberAt c x)).filter (· != "?"), m := loc.map (·.1), l := loc.map (·.2.line) }
 
+-- past this many ms in flight a mutant is taken for an endless loop; `b` is the baseline
+def lim (b : Nat) : Nat := 10 * b + 30000
+
 -- `p` is the mutation site, `e` the first error, both in the original text
 def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : Option (String × Position)) : V :=
   let k := spanAt cmds e
@@ -898,7 +901,7 @@ partial def sup (o : Opts) (p : String) (r w : IO.FS.Handle) (a : Array String) 
     let (s, pe) ← drain r s pe (← IO.monoMsNow)
     if let some c := x then return (s, pe, c, #[])
     let t ← IO.monoMsNow
-    let h := ((s.f.toArray.filter fun (_, b, _) => t - b > 10 * s.b + 30000).map (·.1)).qsort (· < ·)
+    let h := ((s.f.toArray.filter fun (_, b, _) => t - b > lim s.b).map (·.1)).qsort (· < ·)
     if h.isEmpty then return ← poll s pe
     ch.kill
     let c ← ch.wait
@@ -1046,7 +1049,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     drive o tag 1 orig lay sites none fun { p, q, r, .. } => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       g.lock <| IO.FS.writeFile path msrc
-      let some (m, log) ← buildAll g ord (some (10 * baseMs + 30000)) | return ⟨.survived, {}⟩
+      let some (m, log) ← buildAll g ord (some (lim baseMs)) | return ⟨.survived, {}⟩
       let some ps := errPos log | return ⟨.crashed, { m }⟩
       if m != t then return ⟨.killed, { m, l := ps.line }⟩
       let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
