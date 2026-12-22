@@ -193,6 +193,10 @@ def memberAt (c : Syntax) (x : String.Pos.Raw) : Syntax :=
   let ms := members c
   (spanAt ms x).elim c fun k => ms[k]!
 
+structure Loc where
+  m : String
+  p : Position
+
 -- the command that fails: its name, and the module and line of its first error
 structure W where
   n : Option String := none
@@ -240,14 +244,14 @@ def W.str : W → String
   | { m := some m, .. } => m
   | _ => "?"
 
-def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option (String × Position)) : W :=
-  { n := (c.map fun c => cName (memberAt c x)).filter (· != "?"), m := loc.map (·.1), l := loc.map (·.2.line) }
+def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option Loc) : W :=
+  { n := (c.map fun c => cName (memberAt c x)).filter (· != "?"), m := loc.map (·.m), l := loc.map (·.p.line) }
 
 -- past this many ms in flight a mutant is taken for an endless loop; `b` is the baseline
 def lim (b : Nat) : Nat := 10 * b + 30000
 
 -- `p` is the mutation site, `e` the first error, both in the original text
-def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : Option (String × Position)) : V :=
+def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : Option Loc) : V :=
   let k := spanAt cmds e
   let w := who (k.map (cmds[·]!)) e loc
   ⟨if k.isSome && spanAt cmds p == k then .stillborn else .killed, w⟩
@@ -267,8 +271,8 @@ structure Lay where
   f : FileMap
   o : Options := {}
 
-def locate (lay : Array Lay) (o : String.Pos.Raw) : Option (String × Position) :=
-  (lay.findRev? (·.s ≤ o)).map fun l => (l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩)
+def locate (lay : Array Lay) (o : String.Pos.Raw) : Option Loc :=
+  (lay.findRev? (·.s ≤ o)).map fun l => ⟨l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩⟩
 
 -- the layout of a mutant that replaced `[p, q)` with `r`
 def moved (lay : Array Lay) (p q : String.Pos.Raw) (r : String) : Array Lay :=
@@ -788,9 +792,9 @@ def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
   let a := locate lay s.p
   let b := locate lay s.q
   let w := if v.k == .killed || v.k == .crashed then v.w.js else .null
-  .mkObj [("file", toJson (a.map (modPath ·.1))),
-    ("line", toJson (a.map (·.2.line))), ("col", toJson (a.map (·.2.column))),
-    ("endLine", toJson (b.map (·.2.line))), ("endCol", toJson (b.map (·.2.column))),
+  .mkObj [("file", toJson (a.map (modPath ·.m))),
+    ("line", toJson (a.map (·.p.line))), ("col", toJson (a.map (·.p.column))),
+    ("endLine", toJson (b.map (·.p.line))), ("endCol", toJson (b.map (·.p.column))),
     ("def", if s.d == "?" then .null else s.d), ("op", s.o),
     ("old", String.Pos.Raw.extract src s.p s.q), ("new", s.r), ("verdict", v.k.str), ("killer", w)]
 
@@ -1118,7 +1122,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     for m in fin.commandState.messages.toList do
       if m.severity == .error then
         let l := locate lay (ic.fileMap.ofPosition m.pos)
-        IO.eprintln (← (l.elim m fun (f, q) => { m with fileName := modPath f, pos := q }).toString)
+        IO.eprintln (← (l.elim m fun x => { m with fileName := modPath x.m, pos := x.p }).toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
   let cmds := fin.commands
   let rcs ← resolvers src fin.commandState.env sn cmds sl
