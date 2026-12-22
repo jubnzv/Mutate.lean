@@ -52,27 +52,34 @@ def identSwaps : List (Name × String) :=
    (`sub?,"add?"),(`mod?,"div?"),
    (`Nat.ble,"Nat.blt"),(`Nat.blt,"Nat.ble")]
 
-partial def collect (src : String) (rc : Name → Bool) (s : Syntax) :
-    Array (String × String.Pos.Raw × String.Pos.Raw × String) := Id.run do
+-- a mutation: `[p, q)` of the source becomes `r`; `o` is its op class
+structure Edit where
+  o : String
+  p : String.Pos.Raw
+  q : String.Pos.Raw
+  r : String
+  deriving Inhabited
+
+partial def collect (src : String) (rc : Name → Bool) (s : Syntax) : Array Edit := Id.run do
   let mut acc := #[]
   for a in s.getArgs do acc := acc ++ collect src rc a
   if let some (_, tag, rs) := swaps.find? (·.1 == s.getKind) then
     if s.getArgs.size > 1 then
       if let (some p, some q) := (s.getArgs[1]!.getPos?, s.getArgs[1]!.getTailPos?) then
-        for r in rs do acc := acc.push (tag, p, q, r)
+        for r in rs do acc := acc.push ⟨tag, p, q, r⟩
   else if let some n := s.isNatLit? then
     if let (some p, some q) := (s.getPos?, s.getTailPos?) then
-      acc := acc.push ("lit", p, q, toString (n + 1))
+      acc := acc.push ⟨"lit", p, q, toString (n + 1)⟩
   else if s.isIdent then
     if let some (_, r) := identSwaps.find? (·.1 == s.getId) then
       if let (some p, some q) := (s.getPos?, s.getTailPos?) then
-        acc := acc.push ("ident", p, q, r)
+        acc := acc.push ⟨"ident", p, q, r⟩
   else if s.isOfKind ``Lean.Parser.Term.app then
     let fn := s.getArg 0
     let args := (s.getArg 1).getArgs
     if fn.isIdent && fn.getId == `flip && args.size ≥ 1 then
       if let (some p, some pa, some qa) := (fn.getPos?, args[0]!.getPos?, args[0]!.getTailPos?) then
-        acc := acc.push ("flip", p, qa, String.Pos.Raw.extract src pa qa)
+        acc := acc.push ⟨"flip", p, qa, String.Pos.Raw.extract src pa qa⟩
     if h : args.size ≥ 2 then
       let a := args[args.size - 2]; let b := args[args.size - 1]
       -- named args are position-independent -> swap is a no-op, fakes a survived
@@ -83,31 +90,31 @@ partial def collect (src : String) (rc : Name → Bool) (s : Syntax) :
           let ta := String.Pos.Raw.extract src pa qa
           let tb := String.Pos.Raw.extract src pb qb
           if ta != tb then  -- f x x, same reason
-            acc := acc.push ("args", pa, qb, tb ++ " " ++ ta)
+            acc := acc.push ⟨"args", pa, qb, tb ++ " " ++ ta⟩
   -- parens: `x - y - z` is `(x - y) - z`, a bare swap would print `z - x - y`
   if nonComm.contains s.getKind && s.getArgs.size > 2 then
     let a := s.getArg 0; let o := s.getArg 1; let b := s.getArg 2
     if let (some pa, some qb, some t, some wa, some wb) :=
         (a.getPos?, b.getTailPos?, ext src o, wrap src a, wrap src b) then
       if wa != wb then
-        acc := acc.push ("operands", pa, qb, wb ++ " " ++ t ++ " " ++ wa)
+        acc := acc.push ⟨"operands", pa, qb, wb ++ " " ++ t ++ " " ++ wa⟩
   let k := s.getKind
   let n := s.getArgs.size
   if let (some p, some q) := (s.getPos?, s.getTailPos?) then
     if odlK.contains k && n > 2 then
       if let (some a, some b) := (wrap src (s.getArg 0), wrap src (s.getArg 2)) then
-        acc := acc.push ("odl", p, q, a)
-        if a != b then acc := acc.push ("odl", p, q, b)
+        acc := acc.push ⟨"odl", p, q, a⟩
+        if a != b then acc := acc.push ⟨"odl", p, q, b⟩
     if unK.contains k && n == 2 then
-      if let some a := wrap src (s.getArg 1) then acc := acc.push ("unary", p, q, a)
+      if let some a := wrap src (s.getArg 1) then acc := acc.push ⟨"unary", p, q, a⟩
     -- `if c then x else x`: both extractions are equivalent mutants, i.e. guaranteed survivors
     if (k == `termIfThenElse || k == `termDepIfThenElse) && n > 5 then
       if let (some a, some b) := (wrap src (s.getArg (n - 3)), wrap src (s.getArg (n - 1))) then
-        if a != b then acc := acc.push ("cbe", p, q, a) |>.push ("cbe", p, q, b)
+        if a != b then acc := acc.push ⟨"cbe", p, q, a⟩ |>.push ⟨"cbe", p, q, b⟩
     if s.isOfKind ``Lean.Parser.Term.app then
-      if let some r := recv src rc (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
+      if let some r := recv src rc (s.getArg 0) then acc := acc.push ⟨"mnr", p, q, r⟩
     if s.isOfKind ``Lean.Parser.Term.pipeProj then
-      if let some r := wrap src (s.getArg 0) then acc := acc.push ("mnr", p, q, r)
+      if let some r := wrap src (s.getArg 0) then acc := acc.push ⟨"mnr", p, q, r⟩
   -- next arm only: all-pairs is quadratic, a 139-arm decoder alone yields 19k mutants
   if s.isOfKind ``Lean.Parser.Term.matchAlts then
     let rs := (s.getArg 0).getArgs.map (·.getArg 3)
@@ -116,7 +123,7 @@ partial def collect (src : String) (rc : Name → Bool) (s : Syntax) :
         let a := rs[i]!; let b := rs[(i + 1) % rs.size]!
         if let (some p, some q, some ta, some tb, some wb) :=
             (a.getPos?, a.getTailPos?, ext src a, ext src b, wrap src b) then
-          if ta != tb then acc := acc.push ("cbr", p, q, wb)
+          if ta != tb then acc := acc.push ⟨"cbr", p, q, wb⟩
   return acc
 
 def isDef (c : Syntax) : Bool :=
@@ -138,16 +145,16 @@ partial def bodies (s : Syntax) : Array Syntax := Id.run do
 def vals : List String := ["default","0","1","true","false"]
 
 -- whole-body -> constant; ill-typed swaps become stillborn, never fatal
-def bodyVals (src : String) (b : Syntax) : Array (String × String.Pos.Raw × String.Pos.Raw × String) := Id.run do
-  let mut acc := #[]
+def bodyVals (src : String) (b : Syntax) : Array Edit := Id.run do
+  let mut acc : Array Edit := #[]
   if b.isOfKind ``Lean.Parser.Command.declValSimple then
     let t := b.getArg 1
     if let (some p, some q) := (t.getPos?, t.getTailPos?) then
       let orig := String.Pos.Raw.extract src p q
-      for c in vals do if c != orig then acc := acc.push ("body", p, q, c)
+      for c in vals do if c != orig then acc := acc.push ⟨"body", p, q, c⟩
   else if b.isOfKind ``Lean.Parser.Command.declValEqns then
     if let (some p, some q) := (b.getPos?, b.getTailPos?) then
-      for c in vals do acc := acc.push ("body", p, q, ":= " ++ c)
+      for c in vals do acc := acc.push ⟨"body", p, q, ":= " ++ c⟩
   return acc
 
 partial def endsProp (t : Syntax) : Bool :=
@@ -260,49 +267,60 @@ def modPath (m : String) : String :=
 
 def readSrc (p : String) : IO String := return (← IO.FS.readFile p).crlfToLf
 
-partial def gather (m : String)
-    (st : List String × List (String × String × List String)) :
-    IO (List String × List (String × String × List String)) := do
-  if st.1.contains m then return st
-  let path := modPath m
-  if !(← System.FilePath.pathExists path) then return (m :: st.1, st.2)
-  let s ← readSrc path
-  let (hdr, _, _) ← Parser.parseHeader (Parser.mkInputContext s path)
-  let he := hdr.raw.getTailPos?.getD ⟨0⟩
-  let body := String.Pos.Raw.extract s he s.rawEndPos
-  let imps := ((headerToImports hdr).toList.map (·.module.toString)).filter (· != "Init")
-  let mut st := (m :: st.1, (m, body, imps) :: st.2)
-  for i in imps do st ← gather i st
-  return st
+-- a source file of the project: its text (`f`), where its header ends (`h`), whether it is a `module`
+-- (`k`), its imports (`im`) and their names without `Init` (`i`)
+structure Src where
+  m : String
+  f : FileMap
+  h : String.Pos.Raw
+  k : Bool
+  im : Array Import
+  i : List String
 
-def reachT (g : List (String × String × List String)) (t : String) : List String := Id.run do
+def Src.b (x : Src) : String := String.Pos.Raw.extract x.f.source x.h x.f.source.rawEndPos
+
+partial def gather (m : String) : List String × List Src → IO (List String × List Src)
+  | (seen, g) => do
+    if seen.contains m then return (seen, g)
+    let path := modPath m
+    if !(← System.FilePath.pathExists path) then return (m :: seen, g)
+    let c := Parser.mkInputContext (← readSrc path) path
+    let (hdr, _, _) ← Parser.parseHeader c
+    let im := headerToImports hdr
+    let i := (im.toList.map (·.module.toString)).filter (· != "Init")
+    let mut st := (m :: seen,
+      { m, f := c.fileMap, h := hdr.raw.getTailPos?.getD ⟨0⟩, k := !hdr.raw[0].isNone, im, i } :: g)
+    for x in i do st ← gather x st
+    return st
+
+def reachT (g : List Src) (t : String) : List String := Id.run do
   let mut r := [t]
   for _ in [0:g.length + 1] do
     for e in g do
-      if !r.contains e.1 && e.2.2.any (fun i => r.contains i) then r := e.1 :: r
+      if !r.contains e.m && e.i.any (fun i => r.contains i) then r := e.m :: r
   return r
 
-def topo (g : List (String × String × List String)) (ns : List String) : List String := Id.run do
+def topo (g : List Src) (ns : List String) : List String := Id.run do
   let mut out : List String := []
   for _ in [0:ns.length + 1] do
     for e in g do
-      if ns.contains e.1 && !out.contains e.1 &&
-         (e.2.2.filter (fun i => ns.contains i)).all (fun i => out.contains i) then
-        out := out ++ [e.1]
+      if ns.contains e.m && !out.contains e.m &&
+         (e.i.filter (fun i => ns.contains i)).all (fun i => out.contains i) then
+        out := out ++ [e.m]
   return out
 
-def below (g : List (String × String × List String)) (k : String) : List String := Id.run do
+def below (g : List Src) (k : String) : List String := Id.run do
   let mut r := [k]
   for _ in [0:g.length + 1] do
     for e in g do
-      if r.contains e.1 then
-        for i in e.2.2 do
+      if r.contains e.m then
+        for i in e.i do
           if !r.contains i then r := i :: r
   return r
 
 -- killer by killer, shortest path first: a mutant dies at its cheapest killer before the
 -- modules only a more expensive one needs are rebuilt
-def killerOrd (g : List (String × String × List String)) (t : String) (inSet ks : List String) :
+def killerOrd (g : List Src) (t : String) (inSet ks : List String) :
     List String :=
   let ps := ks.map fun k => (topo g (inSet.filter (below g k).contains)).filter (· != t)
   let ps := (ps.toArray.qsort (·.length < ·.length)).toList
@@ -662,12 +680,15 @@ def lazies (lay : Array Lay) (ic : Parser.InputContext) (sn : Array Frontend.Sta
     lz := nl
   return lz
 
-abbrev Site := String × String × String.Pos.Raw × String.Pos.Raw × String
+-- an edit and the def it is in
+structure Site extends Edit where
+  d : String
+  deriving Inhabited
 
 -- `rcs` is per command; a command without one treats every dotted callee as a receiver
 def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.Raw)
     (rcs : Array (Name → Bool)) : Array Site := Id.run do
-  let mut sites := #[]
+  let mut sites : Array Site := #[]
   for i in [0:cmds.size] do
     let c := cmds[i]!
     if isDef c then
@@ -678,10 +699,8 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
             let nm := cName m
             if keepDef o nm && !isSpec m then
               for b in bodies m do
-                for s in collect src r b do
-                  if keepOp o s.1 then sites := sites.push (nm, s)
-                for s in bodyVals src b do
-                  if keepOp o s.1 then sites := sites.push (nm, s)
+                for e in collect src r b ++ bodyVals src b do
+                  if keepOp o e.o then sites := sites.push { toEdit := e, d := nm }
   return sites
 
 def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
@@ -718,9 +737,8 @@ def W.js (w : W) : Json :=
   else .mkObj [("name", toJson w.n), ("file", toJson (w.m.map modPath)), ("line", toJson w.l)]
 
 def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
-  let (nm, op, p, q, r) := s
-  let a := locate lay p
-  let b := locate lay q
+  let a := locate lay s.p
+  let b := locate lay s.q
   let (t, w) := match v with
     | .killed w => ("killed", w.js)
     | .survived => ("survived", .null)
@@ -729,8 +747,8 @@ def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
   .mkObj [("file", toJson (a.map (modPath ·.1))),
     ("line", toJson (a.map (·.2.line))), ("col", toJson (a.map (·.2.column))),
     ("endLine", toJson (b.map (·.2.line))), ("endCol", toJson (b.map (·.2.column))),
-    ("def", if nm == "?" then .null else nm), ("op", op),
-    ("old", String.Pos.Raw.extract src p q), ("new", r), ("verdict", t), ("killer", w)]
+    ("def", if s.d == "?" then .null else s.d), ("op", s.o),
+    ("old", String.Pos.Raw.extract src s.p s.q), ("new", s.r), ("verdict", t), ("killer", w)]
 
 -- everything but the verdicts: with `--json` stdout is for records only
 def say (o : Opts) (s : String) : IO Unit := do
@@ -788,12 +806,11 @@ def V.cls : V → Nat
 def rend (o : Opts) (src : String) (lay : Array Lay) (s : Site) (v : V) : String :=
   if o.json then (row src lay s v).compress
   else
-    let (nm, _, _, _, r) := s
     match v with
-    | .killed w => s!"{nm}  {oneLine r}  killed  {w.str}"
-    | .survived => s!"{nm}  -> {oneLine r}  survived"
-    | .stillborn w => s!"{nm}  {oneLine r}  stillborn  {w.str}"
-    | .crashed w => s!"{nm}  {oneLine r}  crashed  {w.str}"
+    | .killed w => s!"{s.d}  {oneLine s.r}  killed  {w.str}"
+    | .survived => s!"{s.d}  -> {oneLine s.r}  survived"
+    | .stillborn w => s!"{s.d}  {oneLine s.r}  stillborn  {w.str}"
+    | .crashed w => s!"{s.d}  {oneLine s.r}  crashed  {w.str}"
 
 -- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
 def emit (o : Opts) (n i d k sv sb el : Nat) (c : String) : IO Unit := do
@@ -1009,7 +1026,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     let baseMs := (← IO.monoMsNow) - t0
     if o.verbose then
       say o s!"baseline builds {ord.length} modules in {baseMs}ms ({sites.size} mutants ~ {(baseMs * sites.size) / 60000}min serial)\n\n"
-    drive o tag 1 orig lay sites none fun (_, _, p, q, r) => do
+    drive o tag 1 orig lay sites none fun { p, q, r, .. } => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       g.lock <| IO.FS.writeFile path msrc
       let some (m, log) ← buildAll g ord (some (10 * baseMs + 30000)) | return .survived
@@ -1039,37 +1056,32 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let seeds := files.map modOf
   let t := seeds.head!
   let (_, g) ← seeds.foldlM (fun st m => gather m st)
-    (([], []) : List String × List (String × String × List String))
+    (([], []) : List String × List Src)
   let inSet := (reachT g t ++ seeds).foldl (fun a m => if a.contains m then a else a ++ [m]) []
   let ord := t :: (topo g inSet).filter (· != t)
   if o.disk then
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
     return
-  let bodyOf := fun m => ((g.find? (·.1 == m)).map (·.2.1)).getD ""
-  let hs ← inSet.foldlM (init := (#[] : Array (Bool × Array Import × String.Pos.Raw × FileMap))) fun a m => do
-    let p := modPath m
-    let c := Parser.mkInputContext (← readSrc p) p
-    let (h, _, _) ← Parser.parseHeader c
-    return a.push (!h.raw[0].isNone, headerToImports h, h.raw.getTailPos?.getD ⟨0⟩, c.fileMap)
-  let isMod := hs.all (·.1)
-  let ls := hs.foldl (fun a h => h.2.1.foldl (fun a i =>
+  let si := inSet.filterMap fun m => g.find? (·.m == m)
+  let isMod := si.all (·.k)
+  let ls := si.foldl (fun a x => x.im.foldl (fun a i =>
     if i.module == `Init || inSet.contains i.module.toString then a else
     let l := (if isMod && i.isExported then "public " else "") ++ (if isMod && i.isMeta then "meta " else "") ++
       "import " ++ (if isMod && i.importAll then "all " else "") ++ i.module.toString ++ "\n"
     if a.contains l then a else a ++ [l]) a) ([] : List String)
   let header := (if isMod then "module\n\n" else "") ++ String.join ls
-  let tBody := bodyOf t
-  let src := header ++ tBody ++ String.join ((ord.drop 1).map fun m => "\n" ++ bodyOf m)
-  let fEnd := (header ++ tBody).rawEndPos
+  let so := ord.filterMap fun m => g.find? (·.m == m)
+  let bs := so.map (·.b)
+  let src := header ++ "\n".intercalate bs
+  let fEnd := (header ++ bs.headD "").rawEndPos
   -- info trees and linters cost time; they go only when nothing can turn a warning into a
   -- verdict, i.e. the source neither guards messages nor makes warnings errors
   let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
-  let (lay, _) := ord.foldl (fun (a, s) m =>
-    let (_, _, _, h, f) := ((inSet.zip hs.toList).find? (·.1 == m)).get!
-    (a.push { m, s := ⟨s⟩, h, f, o := opts0 fast }, s + (bodyOf m).utf8ByteSize + 1))
+  let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
+    (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast }, s + b.utf8ByteSize + 1))
     ((#[] : Array Lay), header.utf8ByteSize)
   -- a module that `import all`s a spliced one reaches its private names: only one shared module has them
-  let sl := if hs.any (·.2.1.any fun i => i.importAll && inSet.contains i.module.toString) then #[] else lay
+  let sl := if si.any (·.im.any fun i => i.importAll && inSet.contains i.module.toString) then #[] else lay
   let name := files.head!
   let ic := Parser.mkInputContext src name
   let (hdr, mpst, ms) ← Parser.parseHeader ic
@@ -1100,8 +1112,8 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let lz ← lazies sl ic sn fin d
   let ix := ixOf sn
   let mut ts : Std.HashMap Nat (Array Bool) := {}
-  for (_, _, p, _, _) in sites do
-    if !ts.contains (ix p) then ts := ts.insert (ix p) (tests d (ix p))
+  for s in sites do
+    if !ts.contains (ix s.p) then ts := ts.insert (ix s.p) (tests d (ix s.p))
   if o.verbose then say o s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n\n"
   let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
       (fs : Frontend.State) : V :=
@@ -1114,7 +1126,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let z ← if s.z == 0 then IO.monoMsNow else pure s.z
     put h (.mkObj [("b", baseMs), ("t", tag), ("n", sites.size), ("z", z)])
     return (h, { s with z })
-  drive o tag jobs src lay sites jn fun (_, _, p, q, r) => do
+  drive o tag jobs src lay sites jn fun { p, q, r, .. } => do
     let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
     let ic2 := Parser.mkInputContext msrc name
     let l2 := moved sl p q r
@@ -1126,12 +1138,11 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     -- a mutant that splits into other commands makes the deferral map meaningless
     if fs.commands.size != fin.commands.size then return vd (← defer l2 ic2 #[] i st #[]).1
     let t := ts.getD i #[]
-    let ord := ((sts.mapIdx fun k (j, _) => (tm.getD j 0, k, j)).filter (t.getD ·.2.2 true)).qsort
+    let ord := ((sts.filter fun (j, _) => t.getD j true).map fun (j, s) => (tm.getD j 0, s)).qsort
       (·.1 < ·.1)
-    for (_, k, _) in ord do
-      if let some (_, s) := sts[k]? then
-        let (_, s') ← step l2 ic2 s false
-        if s'.commandState.messages.hasErrors then return vd s'
+    for (_, s) in ord do
+      let (_, s') ← step l2 ic2 s false
+      if s'.commandState.messages.hasErrors then return vd s'
     return .survived
 
 unsafe def main (args : List String) : IO Unit := do
