@@ -43,6 +43,8 @@ A run is complete if it exits with 0; the number of records then equals the sum 
 - `--shard I/N` mutates only sites `i % N == I`, so N processes can run disjoint slices in parallel; concatenate their output. Off by default.
 - `--disk` judges each mutant by a real build instead of in memory, see [Default mode and `--disk`](#default-mode-and---disk). Slower: every mutant rebuilds the path. Off by default.
 
+A valued option is written `--opt V` or `--opt=V`. An unknown option, an option without its value, an empty list, a value that is not a number and a `--shard` that is not `I/N` with `I < N` are errors: the tool exits with 1 before anything runs.
+
 ## Default mode and `--disk`
 By default the target and the files after it are spliced into one source under the union of their imports and elaborated in memory. Every spliced file is still elaborated as a module of its own: its `private` names, `open`s, namespaces, `variable`s, options and its `local` and `scoped` notations, instances and attributes end with the file. What still differs from the real build:
 - The imports are shared: a file sees what the others import (e.g. an imported `syntax "this"` reserves `this` for every spliced file).

@@ -326,54 +326,52 @@ structure Opts where
   json : Bool := false
   files : List String := []
 
-def withShard (o : Opts) (spec : String) : Opts :=
-  match spec.splitOn "/" with
-  | [i, n] => { o with shardI := i.toNat!, shardN := n.toNat! }
-  | _ => o
+def nat (k v : String) : Except String Nat :=
+  match v.toNat? with
+  | some n => pure n
+  | none => throw s!"bad {k} {v}: a number is expected"
 
-partial def parseArgs (as : List String) (o : Opts) : Opts :=
+def pats (k v : String) : Except String (List String) :=
+  match splitPats v with
+  | [] => throw s!"{k} needs a value"
+  | l => pure l
+
+def shard (v : String) : Except String (Nat × Nat) :=
+  match (v.splitOn "/").map (·.toNat?) with
+  | [some i, some n] =>
+    if i < n then pure (i, n) else throw s!"bad --shard {v}: shard index must be < shard count"
+  | _ => throw s!"bad --shard {v}: I/N is expected"
+
+def setOpt (o : Opts) (k : String) : Option (String → Except String Opts) :=
+  match k with
+  | "--include-def" => some fun v => return { o with incl := o.incl ++ (← pats k v) }
+  | "--exclude-def" => some fun v => return { o with excl := o.excl ++ (← pats k v) }
+  | "--ops" => some fun v => return { o with ops := o.ops ++ (← pats k v) }
+  | "--no-ops" => some fun v => return { o with noOps := o.noOps ++ (← pats k v) }
+  | "--sample" => some fun v => return { o with sample := ← nat k v }
+  | "--seed" => some fun v => return { o with seed := ← nat k v }
+  | "--shard" => some fun v => do
+    let (i, n) ← shard v
+    return { o with shardI := i, shardN := n }
+  | _ => none
+
+partial def parseArgs (as : List String) (o : Opts) : Except String Opts :=
   match as with
-  | [] => o
+  | [] => pure o
   | a :: t =>
     if a == "-v" || a == "--verbose" then parseArgs t { o with verbose := true }
     else if a == "--disk" then parseArgs t { o with disk := true }
     else if a == "--json" then parseArgs t { o with json := true }
-    else if a.startsWith "--include-def=" then parseArgs t { o with incl := o.incl ++ splitPats (a.drop 14).toString }
-    else if a.startsWith "--exclude-def=" then parseArgs t { o with excl := o.excl ++ splitPats (a.drop 14).toString }
-    else if a == "--include-def" then
-      match t with
-      | p :: t' => parseArgs t' { o with incl := o.incl ++ splitPats p }
-      | [] => o
-    else if a == "--exclude-def" then
-      match t with
-      | p :: t' => parseArgs t' { o with excl := o.excl ++ splitPats p }
-      | [] => o
-    else if a.startsWith "--ops=" then parseArgs t { o with ops := o.ops ++ splitPats (a.drop 6).toString }
-    else if a.startsWith "--no-ops=" then parseArgs t { o with noOps := o.noOps ++ splitPats (a.drop 9).toString }
-    else if a == "--ops" then
-      match t with
-      | p :: t' => parseArgs t' { o with ops := o.ops ++ splitPats p }
-      | [] => o
-    else if a == "--no-ops" then
-      match t with
-      | p :: t' => parseArgs t' { o with noOps := o.noOps ++ splitPats p }
-      | [] => o
-    else if a.startsWith "--sample=" then parseArgs t { o with sample := (a.drop 9).toString.toNat! }
-    else if a.startsWith "--seed=" then parseArgs t { o with seed := (a.drop 7).toString.toNat! }
-    else if a == "--sample" then
-      match t with
-      | p :: t' => parseArgs t' { o with sample := p.toNat! }
-      | [] => o
-    else if a == "--seed" then
-      match t with
-      | p :: t' => parseArgs t' { o with seed := p.toNat! }
-      | [] => o
-    else if a.startsWith "--shard=" then parseArgs t (withShard o (a.drop 8).toString)
-    else if a == "--shard" then
-      match t with
-      | p :: t' => parseArgs t' (withShard o p)
-      | [] => o
-    else parseArgs t { o with files := o.files ++ [a] }
+    else if !a.startsWith "-" then parseArgs t { o with files := o.files ++ [a] }
+    else
+      let (k, v, t) := match a.splitOn "=", t with
+        | k :: v :: vs, t => (k, some ("=".intercalate (v :: vs)), t)
+        | _, v :: t => (a, some v, t)
+        | _, [] => (a, none, [])
+      match setOpt o k, v with
+      | none, _ => throw s!"unknown option {a}"
+      | some _, none => throw s!"{k} needs a value"
+      | some f, some v => do parseArgs t (← f v)
 
 def keepDef (o : Opts) (nm : String) : Bool :=
   (o.incl.isEmpty || o.incl.any (hasSub · nm)) && !o.excl.any (hasSub · nm)
@@ -1031,8 +1029,6 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if files.isEmpty then
     throw <| IO.userError
       "usage: Mutate.lean [-v] [--json] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
-  if o.shardN > 0 && o.shardI >= o.shardN then
-    throw <| IO.userError s!"bad --shard {o.shardI}/{o.shardN}: shard index must be < shard count"
   for f in files do
     let fp := modPath (modOf f)
     if !(← System.FilePath.pathExists fp) then
@@ -1140,7 +1136,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
 
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
-  let o := parseArgs args {}
+  let o ← IO.ofExcept (parseArgs args {})
   let jf ← if o.disk then pure none else IO.getEnv "MUTATE_J"
   if !o.disk && jf.isNone then
     if let some a ← argv then
