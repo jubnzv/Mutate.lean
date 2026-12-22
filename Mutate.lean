@@ -199,11 +199,40 @@ structure W where
   m : Option String := none
   l : Option Nat := none
 
-inductive V where
-  | killed (w : W)
-  | survived
-  | stillborn (w : W)
-  | crashed (w : W)
+inductive K where
+  | killed | survived | stillborn | crashed
+  deriving BEq, Inhabited
+
+-- the order of the summary, of a tally and of the numbers in the journal
+def K.all : List K := [.killed, .survived, .stillborn, .crashed]
+
+def K.str : K → String
+  | .killed => "killed"
+  | .survived => "survived"
+  | .stillborn => "stillborn"
+  | .crashed => "crashed"
+
+def K.ix (k : K) : Nat := K.all.idxOf k
+
+def K.of (n : Nat) : K := K.all.getD n .crashed
+
+-- `w` is empty for `survived`
+structure V where
+  k : K
+  w : W := {}
+
+-- how many mutants got each verdict, in the order of `K.all`
+structure T where
+  a : Array Nat := K.all.toArray.map fun _ => 0
+
+def T.add (t : T) (k : K) : T := { a := t.a.modify k.ix (· + 1) }
+
+def T.n (t : T) : Nat := t.a.foldl (· + ·) 0
+
+-- `crashed` is shown only when there is one
+def T.str (t : T) (sep : String) : String :=
+  sep.intercalate ((K.all.filter fun k => k != .crashed || t.a.getD k.ix 0 > 0).map fun k =>
+    s!"{k.str}={t.a.getD k.ix 0}")
 
 def W.str : W → String
   | { n := some n, .. } => n
@@ -218,7 +247,7 @@ def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option (String × Positi
 def whoAt (cmds : Array Syntax) (p e : String.Pos.Raw) (loc : Option (String × Position)) : V :=
   let k := spanAt cmds e
   let w := who (k.map (cmds[·]!)) e loc
-  if k.isSome && spanAt cmds p == k then .stillborn w else .killed w
+  ⟨if k.isSome && spanAt cmds p == k then .stillborn else .killed, w⟩
 
 -- where a position of the mutated text sat in the original, `[p, q)` having become `r`
 def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Pos.Raw :=
@@ -739,16 +768,12 @@ def W.js (w : W) : Json :=
 def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
   let a := locate lay s.p
   let b := locate lay s.q
-  let (t, w) := match v with
-    | .killed w => ("killed", w.js)
-    | .survived => ("survived", .null)
-    | .stillborn _ => ("stillborn", .null)
-    | .crashed w => ("crashed", w.js)
+  let w := if v.k == .killed || v.k == .crashed then v.w.js else .null
   .mkObj [("file", toJson (a.map (modPath ·.1))),
     ("line", toJson (a.map (·.2.line))), ("col", toJson (a.map (·.2.column))),
     ("endLine", toJson (b.map (·.2.line))), ("endCol", toJson (b.map (·.2.column))),
     ("def", if s.d == "?" then .null else s.d), ("op", s.o),
-    ("old", String.Pos.Raw.extract src s.p s.q), ("new", s.r), ("verdict", t), ("killer", w)]
+    ("old", String.Pos.Raw.extract src s.p s.q), ("new", s.r), ("verdict", v.k.str), ("killer", w)]
 
 -- everything but the verdicts: with `--json` stdout is for records only
 def say (o : Opts) (s : String) : IO Unit := do
@@ -762,7 +787,7 @@ def put (h : IO.FS.Handle) (j : Json) : IO Unit := do
 
 -- the journal a worker writes and its supervisor reads. `b`: the baseline in ms, `t`: the sample
 -- and shard tag of the summary, `n`: the number of sites, `z`: when the run started. `d`: the class
--- (`V.cls`) of every judged site. `f`: the sites in flight, each with the time its start was read
+-- (`K.ix`) of every judged site. `f`: the sites in flight, each with the time its start was read
 -- and its line as `crashed`. `u`: the suspects -- in flight together when the worker died, each is
 -- judged again alone.
 structure J where
@@ -770,7 +795,7 @@ structure J where
   t : String := ""
   n : Nat := 0
   z : Nat := 0
-  d : Std.HashMap Nat Nat := {}
+  d : Std.HashMap Nat K := {}
   u : Std.HashSet Nat := {}
   f : Std.HashMap Nat (Nat × String) := {}
 
@@ -779,53 +804,36 @@ def J.add (s : J) (now : Nat) (l : String) : J := Id.run do
   let g (k : String) : Option Nat := (j.getObjValAs? Nat k).toOption
   let c (k : String) : String := ((j.getObjValAs? String k).toOption).getD ""
   if let some i := g "s" then return { s with f := s.f.insertIfNew i (now, c "c") }
-  if let some i := g "d" then return { s with d := s.d.insert i ((g "v").getD 0), f := s.f.erase i }
+  if let some i := g "d" then return { s with d := s.d.insert i (K.of ((g "v").getD 0)), f := s.f.erase i }
   if let some i := g "u" then return { s with u := s.u.insert i }
   if let some b := g "b" then
     return { s with b, t := c "t", n := (g "n").getD 0, z := (g "z").getD 0 }
   return s
 
-def J.tal (s : J) : Nat × Nat × Nat × Nat :=
-  s.d.fold (init := (0, 0, 0, 0)) fun (k, sv, sb, cr) _ c =>
-    match c with
-    | 0 => (k + 1, sv, sb, cr)
-    | 1 => (k, sv + 1, sb, cr)
-    | 2 => (k, sv, sb + 1, cr)
-    | _ => (k, sv, sb, cr + 1)
+def J.tal (s : J) : T := s.d.fold (init := {}) fun t _ k => t.add k
 
 partial def drain (r : IO.FS.Handle) (s : J) (pe : String) (now : Nat) : IO (J × String) := do
   let l := pe ++ (← r.getLine)
   if l.endsWith "\n" then drain r (s.add now l) "" now else return (s, l)
 
-def V.cls : V → Nat
-  | .killed _ => 0
-  | .survived => 1
-  | .stillborn _ => 2
-  | .crashed _ => 3
-
 def rend (o : Opts) (src : String) (lay : Array Lay) (s : Site) (v : V) : String :=
   if o.json then (row src lay s v).compress
-  else
-    match v with
-    | .killed w => s!"{s.d}  {oneLine s.r}  killed  {w.str}"
-    | .survived => s!"{s.d}  -> {oneLine s.r}  survived"
-    | .stillborn w => s!"{s.d}  {oneLine s.r}  stillborn  {w.str}"
-    | .crashed w => s!"{s.d}  {oneLine s.r}  crashed  {w.str}"
+  else if v.k == .survived then s!"{s.d}  -> {oneLine s.r}  survived"
+  else s!"{s.d}  {oneLine s.r}  {v.k.str}  {v.w.str}"
 
 -- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
-def emit (o : Opts) (n i d k sv sb el : Nat) (c : String) : IO Unit := do
+def emit (o : Opts) (n i : Nat) (t : T) (el : Nat) (c : String) : IO Unit := do
+  let d := t.n
   let mut out := if o.json then "" else if o.verbose then s!"[{i + 1}/{n}] {c}\n" else s!"  {c}\n"
   if o.verbose && (d % 25 == 0 || d == n) then
-    out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  killed={k} survived={sv} stillborn={sb}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
+    out := out ++ s!"  -- {d}/{n} ({(100*d)/n}%)  {t.str " "}  elapsed={el/60000}m  eta~{((el / d) * (n - d))/60000}m\n"
   if o.json then
     IO.print ("\n" ++ c ++ "\n")
     (← IO.getStdout).flush
   say o out
 
-def tot (o : Opts) (tag : String) (t : Nat × Nat × Nat × Nat) : IO Unit := do
-  let (k, sv, sb, cr) := t
-  let crashed := if cr > 0 then s!"  crashed={cr}" else ""
-  say o s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}\n"
+def tot (o : Opts) (tag : String) (t : T) : IO Unit :=
+  say o s!"\n{t.str "  "}{tag}\n"
 
 -- `w` workers pull sites off a shared counter, so lines come out as mutants finish and `[i/n]`
 -- is the site, not the arrival order.
@@ -844,17 +852,11 @@ def drive (o : Opts) (tag : String) (w : Nat) (src : String) (lay : Array Lay) (
         let x ← next.modifyGet fun k => (k, k + 1)
         let some i := ids[x]? | break
         let s := sites[i]!
-        jn.forM fun (h, _) => put h (.mkObj [("s", i), ("c", rend o src lay s (.crashed {}))])
+        jn.forM fun (h, _) => put h (.mkObj [("s", i), ("c", rend o src lay s ⟨.crashed, {}⟩)])
         let v ← judge s
-        let (k, sv, sb, cr) ← tal.modifyGet fun (k, sv, sb, cr) =>
-          let t := match v with
-            | .killed _ => (k + 1, sv, sb, cr)
-            | .survived => (k, sv + 1, sb, cr)
-            | .stillborn _ => (k, sv, sb + 1, cr)
-            | .crashed _ => (k, sv, sb, cr + 1)
-          (t, t)
-        emit o n i (k + sv + sb + cr) k sv sb ((← IO.monoMsNow) - tStart) (rend o src lay s v)
-        jn.forM fun (h, _) => put h (.mkObj [("d", i), ("v", v.cls)])
+        let t ← tal.modifyGet fun t => let t := t.add v.k; (t, t)
+        emit o n i t ((← IO.monoMsNow) - tStart) (rend o src lay s v)
+        jn.forM fun (h, _) => put h (.mkObj [("d", i), ("v", v.k.ix)])
     let ts ← (List.range w).mapM fun _ => IO.asTask (prio := .dedicated) work
     for t in ts do IO.ofExcept (← IO.wait t)
   let (sus, rest) := ((Array.range n).filter (!js.d.contains ·)).partition js.u.contains
@@ -896,10 +898,9 @@ partial def sup (o : Opts) (p : String) (r w : IO.FS.Handle) (a : Array String) 
   let mut s := s
   for i in bad do
     let some (_, c) := s.f[i]? | continue
-    s := { s with d := s.d.insert i 3, f := s.f.erase i }
-    let (k, sv, sb, _) := s.tal
-    emit o s.n i s.d.size k sv sb ((← IO.monoMsNow) - s.z) c
-    put w (.mkObj [("d", i), ("v", 3)])
+    s := { s with d := s.d.insert i .crashed, f := s.f.erase i }
+    emit o s.n i s.tal ((← IO.monoMsNow) - s.z) c
+    put w (.mkObj [("d", i), ("v", K.crashed.ix)])
   if h.isEmpty && fl.size > 1 then
     for i in fl do
       put w (.mkObj [("u", i)])
@@ -1029,9 +1030,9 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     drive o tag 1 orig lay sites none fun { p, q, r, .. } => do
       let msrc := String.Pos.Raw.extract orig ⟨0⟩ p ++ r ++ String.Pos.Raw.extract orig q orig.rawEndPos
       g.lock <| IO.FS.writeFile path msrc
-      let some (m, log) ← buildAll g ord (some (10 * baseMs + 30000)) | return .survived
-      let some ps := errPos log | return .crashed { m }
-      if m != t then return .killed { m, l := ps.line }
+      let some (m, log) ← buildAll g ord (some (10 * baseMs + 30000)) | return ⟨.survived, {}⟩
+      let some ps := errPos log | return ⟨.crashed, { m }⟩
+      if m != t then return ⟨.killed, { m, l := ps.line }⟩
       let e := unshift p q r ((Parser.mkInputContext msrc path).fileMap.ofPosition ps)
       return whoAt cmds p e (locate lay e)
   finally
@@ -1117,11 +1118,11 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if o.verbose then say o s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n\n"
   let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
       (fs : Frontend.State) : V :=
-    if !fs.commandState.messages.hasErrors then .survived
+    if !fs.commandState.messages.hasErrors then ⟨.survived, {}⟩
     else
       let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
       let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
-      if fs.commands.size == i + 1 then .stillborn w else .killed w
+      ⟨if fs.commands.size == i + 1 then .stillborn else .killed, w⟩
   let jn ← jr.mapM fun (h, s) => do
     let z ← if s.z == 0 then IO.monoMsNow else pure s.z
     put h (.mkObj [("b", baseMs), ("t", tag), ("n", sites.size), ("z", z)])
@@ -1132,7 +1133,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let l2 := moved sl p q r
     let i := ix p
     let vd := verdict i ic2 p q r
-    let some st := sn[i]? | return .crashed {}
+    let some st := sn[i]? | return ⟨.crashed, {}⟩
     let (fs, sts) ← defer l2 ic2 (lz.setIfInBounds i false) i st #[]
     if fs.commandState.messages.hasErrors then return vd fs
     -- a mutant that splits into other commands makes the deferral map meaningless
@@ -1143,7 +1144,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     for (_, s) in ord do
       let (_, s') ← step l2 ic2 s false
       if s'.commandState.messages.hasErrors then return vd s'
-    return .survived
+    return ⟨.survived, {}⟩
 
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
