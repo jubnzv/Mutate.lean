@@ -168,9 +168,8 @@ def isSpec (d : Syntax) : Bool :=
   match d.find? (fun s => s.isOfKind ``Lean.Parser.Command.declSig || s.isOfKind ``Lean.Parser.Command.optDeclSig) with
   | some g => ((g.getArg 1).find? (·.isOfKind ``Lean.Parser.Term.typeSpec)).any (endsProp <| ·.getArg 1)
   | none => false
-def cName (c : Syntax) : String :=
-  match c.find? (·.isOfKind ``Lean.Parser.Command.declId) with
-  | some d => (d.getArg 0).getId.toString | none => "?"
+def cName (c : Syntax) : Option String :=
+  (c.find? (·.isOfKind ``Lean.Parser.Command.declId)).map fun d => (d.getArg 0).getId.toString
 
 def spanAt (cmds : Array Syntax) (x : String.Pos.Raw) : Option Nat :=
   cmds.findIdx? fun c => match c.getPos?, c.getTailPos? with
@@ -245,7 +244,7 @@ def W.str : W → String
   | _ => "?"
 
 def who (c : Option Syntax) (x : String.Pos.Raw) (loc : Option Loc) : W :=
-  { n := (c.map fun c => cName (memberAt c x)).filter (· != "?"), m := loc.map (·.m), l := loc.map (·.p.line) }
+  { n := c.bind fun c => cName (memberAt c x), m := loc.map (·.m), l := loc.map (·.p.line) }
 
 -- past this many ms in flight a mutant is taken for an endless loop; `b` is the baseline
 def lim (b : Nat) : Nat := 10 * b + 30000
@@ -732,10 +731,12 @@ def lazies (lay : Array Lay) (ic : Parser.InputContext) (sn : Array Frontend.Sta
     lz := nl
   return lz
 
--- an edit and the def it is in
+-- an edit and the def it is in, none for an anonymous `instance`
 structure Site extends Edit where
-  d : String
+  d : Option String
   deriving Inhabited
+
+def Site.nm (s : Site) : String := s.d.getD "?"
 
 -- `rcs` is per command; a command without one treats every dotted callee as a receiver
 def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.Raw)
@@ -749,7 +750,7 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
           let r := rcs.getD i fun _ => false
           for m in members c do
             let nm := cName m
-            if keepDef o nm && !isSpec m then
+            if keepDef o (nm.getD "?") && !isSpec m then
               for b in bodies m do
                 for e in collect src r b ++ bodyVals src b do
                   if keepOp o e.o then sites := sites.push { toEdit := e, d := nm }
@@ -795,7 +796,7 @@ def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
   .mkObj [("file", toJson (a.map (modPath ·.m))),
     ("line", toJson (a.map (·.p.line))), ("col", toJson (a.map (·.p.column))),
     ("endLine", toJson (b.map (·.p.line))), ("endCol", toJson (b.map (·.p.column))),
-    ("def", if s.d == "?" then .null else s.d), ("op", s.o),
+    ("def", toJson s.d), ("op", s.o),
     ("old", String.Pos.Raw.extract src s.p s.q), ("new", s.r), ("verdict", v.k.str), ("killer", w)]
 
 -- everything but the verdicts: with `--json` stdout is for records only
@@ -841,8 +842,8 @@ partial def drain (r : IO.FS.Handle) (s : J) (pe : String) (now : Nat) : IO (J �
 
 def rend (o : Opts) (src : String) (lay : Array Lay) (s : Site) (v : V) : String :=
   if o.json then (row src lay s v).compress
-  else if v.k == .survived then s!"{s.d}  -> {oneLine s.r}  survived"
-  else s!"{s.d}  {oneLine s.r}  {v.k.str}  {v.w.str}"
+  else if v.k == .survived then s!"{s.nm}  -> {oneLine s.r}  survived"
+  else s!"{s.nm}  {oneLine s.r}  {v.k.str}  {v.w.str}"
 
 -- A record starts with a newline: the target's own code prints to our stdout and may stop mid-line.
 def emit (o : Opts) (n i : Nat) (t : T) (el : Nat) (c : String) : IO Unit := do
