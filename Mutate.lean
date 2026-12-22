@@ -26,7 +26,6 @@ def odlK : List Name :=
 
 def unK : List Name := [`«term!_»,`«term¬_»,`«term-_»]
 
--- every mutation site carries an op tag so `--ops`/`--no-ops` can select classes
 def opTags : List String :=
   (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body","odl","mnr","cbr","cbe","unary"]
 
@@ -327,7 +326,6 @@ structure Opts where
   json : Bool := false
   files : List String := []
 
--- "I/N": shard I of N. 0/1 means "everything", i.e. the same as not sharding.
 def withShard (o : Opts) (spec : String) : Opts :=
   match spec.splitOn "/" with
   | [i, n] => { o with shardI := i.toNat!, shardN := n.toNat! }
@@ -377,12 +375,9 @@ partial def parseArgs (as : List String) (o : Opts) : Opts :=
       | [] => o
     else parseArgs t { o with files := o.files ++ [a] }
 
--- substring match on the declaration name; include (if any) must match, exclude wins
 def keepDef (o : Opts) (nm : String) : Bool :=
   (o.incl.isEmpty || o.incl.any (hasSub · nm)) && !o.excl.any (hasSub · nm)
 
--- deterministic subset: partial Fisher-Yates driven by an LCG. Same --sample/--seed
--- always selects the same sites, so a sampled run is reproducible.
 def sampleSites {α : Type} (n seed : Nat) (a : Array α) : Array α := Id.run do
   if n == 0 || n >= a.size then return a
   let mut arr := a
@@ -393,7 +388,6 @@ def sampleSites {α : Type} (n seed : Nat) (a : Array α) : Array α := Id.run d
     arr := arr.swapIfInBounds i j
   return arr.take n
 
--- exact match on the op tag; `--ops` (if any) must match, `--no-ops` wins
 def keepOp (o : Opts) (tag : String) : Bool :=
   (o.ops.isEmpty || o.ops.contains tag) && !o.noOps.contains tag
 
@@ -750,6 +744,11 @@ def put (h : IO.FS.Handle) (j : Json) : IO Unit := do
   h.putStr (j.compress ++ "\n")
   h.flush
 
+-- the journal a worker writes and its supervisor reads. `b`: the baseline in ms, `t`: the sample
+-- and shard tag of the summary, `n`: the number of sites, `z`: when the run started. `d`: the class
+-- (`V.cls`) of every judged site. `f`: the sites in flight, each with the time its start was read
+-- and its line as `crashed`. `u`: the suspects -- in flight together when the worker died, each is
+-- judged again alone.
 structure J where
   b : Nat := 0
   t : String := ""
@@ -814,8 +813,7 @@ def tot (o : Opts) (tag : String) (t : Nat × Nat × Nat × Nat) : IO Unit := do
   say o s!"\nkilled={k}  survived={sv}  stillborn={sb}{crashed}{tag}\n"
 
 -- `w` workers pull sites off a shared counter, so lines come out as mutants finish and `[i/n]`
--- is the site, not the arrival order. Every line is flushed so redirected output is live, and
--- verbose mode prints a measured ETA: a long run is otherwise indistinguishable from a hung one.
+-- is the site, not the arrival order.
 -- A supervised worker (`jn`) journals each site before and after it is judged, skips the sites
 -- already done and judges the suspects first, one at a time; only an unsupervised run prints the summary.
 def drive (o : Opts) (tag : String) (w : Nat) (src : String) (lay : Array Lay) (sites : Array Site)
@@ -1033,7 +1031,6 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if files.isEmpty then
     throw <| IO.userError
       "usage: Mutate.lean [-v] [--json] [--disk] [--include-def P,..] [--exclude-def P,..] [--ops O,..] [--no-ops O,..] [--sample N] [--seed S] [--shard I/N] <target> [killer...]"
-  -- Validate only the files named on the command line
   if o.shardN > 0 && o.shardI >= o.shardN then
     throw <| IO.userError s!"bad --shard {o.shardI}/{o.shardN}: shard index must be < shard count"
   for f in files do

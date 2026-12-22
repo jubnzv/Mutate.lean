@@ -1,9 +1,5 @@
 name = "Mutate"
 defaultTargets = ["Mutate"]
 
-# Mutation-testing harness for Lean proofs (toolchain-agnostic; no deps beyond Lean core).
-# Mutate.lean -- the runner (`def main`): mutates def bodies of a target file, re-elaborates each,
-#                classifies killed/survived/stillborn. Invoked via `lake env lean --run` from the
-#                TARGET model's lake project (so the model's imports resolve). See README.
 [[lean_lib]]
 name = "Mutate"
