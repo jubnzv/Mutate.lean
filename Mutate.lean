@@ -485,6 +485,14 @@ partial def trail (c : Bool) (lay : Array Lay) (ic : Parser.InputContext) (st : 
   if done || (!c && s.commandState.messages.hasErrors) then return ((sn.push st).push s, tm)
   trail c lay ic s (sn.push st) tm
 
+def imp (ic : Parser.InputContext) : IO (TSyntax ``Parser.Module.header × Environment × ModuleParserState) := do
+  let (hdr, mpst, ms) ← Parser.parseHeader ic
+  let (env, ms) ← processHeader hdr {} ms ic
+  if ms.hasErrors then
+    for m in ms.toList do IO.eprintln (← m.toString)
+    throw <| IO.userError "header import failed"
+  return (hdr, env, mpst)
+
 def opts0 (fast : Bool) : Options :=
   if fast then ({} : Options).setBool `linter.all false else {}
 
@@ -1027,11 +1035,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
     IO.eprintln log
     throw <| IO.userError s!"refusing to run: the baseline does not build ({m})"
   let ic := Parser.mkInputContext orig path
-  let (hdr, mpst, ms) ← Parser.parseHeader ic
-  let (env, ms) ← processHeader hdr {} ms ic
-  if ms.hasErrors then
-    for m in ms.toList do IO.eprintln (← m.toString)
-    throw <| IO.userError "header import failed"
+  let (hdr, env, mpst) ← imp ic
   let (sn, _) ← boot ic env mpst true (c := true)
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   let cmds := fin.commands
@@ -1109,11 +1113,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let sl := if si.any (·.im.any fun i => i.importAll && inSet.contains i.module.toString) then #[] else lay
   let name := files.head!
   let ic := Parser.mkInputContext src name
-  let (hdr, mpst, ms) ← Parser.parseHeader ic
-  let (env, ms) ← processHeader hdr {} ms ic
-  if ms.hasErrors then
-    for m in ms.toList do IO.eprintln (← m.toString)
-    throw <| IO.userError "header import failed"
+  let (_, env, mpst) ← imp ic
   let t0 ← IO.monoMsNow
   let (sn, tm) ← boot ic env mpst fast sl
   let baseMs := (← IO.monoMsNow) - t0
