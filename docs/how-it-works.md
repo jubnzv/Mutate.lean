@@ -22,7 +22,11 @@ A mutant that reaches a coercion instance, a match pattern, a macro, or an elabo
 In default mode the target and the files after it are one source. Before the first command of each file the state is switched to that file: its own main module (so `private` names do not collide), a fresh scope (no namespace, `open`, `variable` or option of the file before), and the scoped extensions back to what is global. A mutant forks from the state kept before its command, so it gets the same switch. The switch is skipped when a spliced file does `import all` of another one: only a shared module reaches those private names.
 
 ## Isolation
-In default mode the tool starts itself again as a worker and only watches it through a journal file. A mutant in flight for more than 10 times the baseline plus 30 s gets the worker killed and is reported `crashed`; so is the mutant in flight when the worker dies. When several were in flight, each is run again alone to find the one. The worker is restarted for the rest. Where `/proc/self/cmdline` cannot be read the run stays in one process, unprotected.
+In default mode the tool starts itself again as a worker and only watches it through a journal file. A mutant in flight for more than 10 times the baseline plus 30 s gets the worker killed and is reported `crashed`; so is the mutant in flight when the worker dies. When several were in flight, each is run again alone to find the one. The worker is restarted for the rest. Under `--disk` the tool also runs in a child of itself and only passes SIGTERM, SIGINT and SIGHUP on to it.
+
+The child is started through `sh` with the soft stack limit raised to 256 MB, or to the hard limit when that is lower: on Lean 4.31 the compiler's recursion on a large `match` does not fit the default 8 MB under the interpreted tool. A limit that is already higher is kept. `lake build` gets back the limit the tool was started with.
+
+Where `/proc/self/cmdline` cannot be read or `sh` cannot be run, the run stays in one process, unprotected and with the stack limit it was given.
 
 ## Info trees and linters
 Info trees and linters are off unless the source uses `#guard_msgs` or `warningAsError`, the two ways a warning can become a verdict.

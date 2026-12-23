@@ -57,7 +57,7 @@ In both modes a def after `#exit` in the target is dead code and is not mutated.
 `--disk` has none of these. It writes each mutant over the target file and runs `lake build` on every module between the target and the killers, one module per call in import order, stopping at the first failure.
 - Before the first mutant it builds the path once with `def «mutate probe» : Unit := ()` appended to the target, to measure a full rebuild. A mutant whose build takes more than 10 times that plus 30 s is stopped and reported `crashed`. The run is refused when the probe does not build.
 - A kill outside the target is reported as `<Module>:<line>`. A failed build with no Lean error position is `crashed` (e.g. an OOM-killed `lean`).
-- The target is restored and rebuilt at the end. On SIGTERM, SIGINT and SIGHUP the running `lake` is killed and the target restored before the tool exits (143, 130, 129). SIGKILL, an OOM kill of the tool itself or a power loss leave the mutant in the file: check `git diff` after one.
+- The target is restored and rebuilt at the end. On SIGTERM, SIGINT and SIGHUP the running `lake` is killed and the target restored before the tool exits (143, 130, 129). The work is done by a child process of the tool: a SIGKILL or an OOM kill of that child, or a power loss, leaves the mutant in the file. Check `git diff` after one.
 
 ## Running with live results
 If you're asked to execute the mutation testing NOT in background: start it with Bash `run_in_background` from the target project, then watch the log with Monitor (stdout is flushed per line, so every verdict is an event):
