@@ -654,16 +654,17 @@ def resolvers (src : String) (env : Environment) (sn : Array Frontend.State) (cm
     let env := env.setMainModule st.commandState.env.mainModule
     return fun n => (ResolveName.resolveGlobalName env sc.opts ns sc.openDecls n).any (·.2.isEmpty)
 
--- from command i to the first error. Commands flagged in `lz` run sorried, and the state before
--- each of them is kept so its proof can be run for real later, alone.
+-- from command i to the first error, to the end of the input or to the first state at `e` or past it,
+-- the flag telling whether the input ended. Commands flagged in `lz` run sorried, and the state
+-- before each of them is kept so its proof can be run for real later, alone.
 partial def defer (lay : Array Lay) (ic : Parser.InputContext) (lz : Array Bool) (i : Nat)
-    (st : Frontend.State) (acc : Array (Nat × Frontend.State)) :
-    IO (Frontend.State × Array (Nat × Frontend.State)) := do
+    (st : Frontend.State) (acc : Array (Nat × Frontend.State)) (e : Option String.Pos.Raw := none) :
+    IO (Bool × Frontend.State × Array (Nat × Frontend.State)) := do
   let z := lz.getD i false
   let (done, s) ← step lay ic st z
   let acc := if z then acc.push (i, st) else acc
-  if done || s.commandState.messages.hasErrors then return (s, acc)
-  defer lay ic lz (i + 1) s acc
+  if done || s.commandState.messages.hasErrors || e.any (· ≤ s.parserState.pos) then return (done, s, acc)
+  defer lay ic lz (i + 1) s acc e
 
 -- the commands that fail when everything in `lz` is sorried
 partial def audit (lay : Array Lay) (ic : Parser.InputContext) (lz : Array Bool) (i : Nat)
@@ -838,6 +839,44 @@ def lazies (lay : Array Lay) (ic : Parser.InputContext) (sn : Array Frontend.Sta
     if nl == lz then throw <| IO.userError "baseline does not elaborate with deferred proofs"
     lz := nl
   return lz
+
+-- one source of the splice: the target and what one killer has on top of it. `b` is where the first
+-- command after the target starts, `n` the number of commands, `ts` what `tests` says per command
+-- with a site
+structure C where
+  src : String
+  ic : Parser.InputContext
+  lay : Array Lay
+  sl : Array Lay
+  b : String.Pos.Raw := ⟨0⟩
+  sn : Array Frontend.State := #[]
+  tm : Array Nat := #[]
+  n : Nat := 0
+  lz : Array Bool := #[]
+  ts : Std.HashMap Nat (Array Bool) := {}
+
+def C.tests (c : C) (i j : Nat) : Bool := (c.ts.getD i #[]).getD j true
+
+-- the parser reads over blanks and comments after a command, so a state between two files already
+-- stands in the one with the next command, also past a file that has none
+def C.skip (c : C) (env : Environment) : C :=
+  match c.lay[1]? with
+  | some l =>
+    let s := Parser.whitespace.run c.ic { env, options := {} } (Parser.getTokenTable env)
+      { Parser.mkParserState c.src with pos := l.s }
+    { c with b := if s.hasError then l.s else s.pos }
+  | none => c
+
+def baseline (c : C) (sn : Array Frontend.State) : IO Frontend.State := do
+  let some fin := sn.back? | throw <| IO.userError "empty baseline"
+  if fin.commandState.messages.hasErrors then
+    IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
+    for m in fin.commandState.messages.toList do
+      if m.severity == .error then
+        let l := locate c.lay (c.ic.fileMap.ofPosition m.pos)
+        IO.eprintln (← (l.elim m fun x => { m with fileName := modPath x.m, pos := x.p }).toString)
+    throw <| IO.userError "refusing to run: fix the baseline first"
+  return fin
 
 -- an edit and the def it is in, none for an anonymous `instance`
 structure Site extends Edit where
@@ -1207,11 +1246,11 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let t := seeds.head!
   let (_, g) ← seeds.foldlM (fun st m => gather m st)
     (([], []) : List String × List Src)
-  let inSet := (reachT g t ++ seeds).foldl (fun a m => if a.contains m then a else a ++ [m]) []
-  let ord := t :: (topo g inSet).filter (· != t)
   if o.disk then
+    let inSet := (reachT g t ++ seeds).foldl (fun a m => if a.contains m then a else a ++ [m]) []
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
     return
+  let inSet := reachT g t
   let si := inSet.filterMap fun m => g.find? (·.m == m)
   let isMod := si.all (·.k)
   let ls := si.foldl (fun a x => x.im.foldl (fun a i =>
@@ -1220,76 +1259,108 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
       "import " ++ (if isMod && i.importAll then "all " else "") ++ i.module.toString ++ "\n"
     if a.contains l then a else a ++ [l]) a) ([] : List String)
   let header := (if isMod then "module\n\n" else "") ++ String.join ls
-  let so := ord.filterMap fun m => g.find? (·.m == m)
-  let bs := so.map (·.b)
-  let src := header ++ "\n".intercalate bs
-  let fEnd := (header ++ bs.headD "").rawEndPos
+  let fEnd := (header ++ (si.find? (·.m == t)).elim "" (·.b)).rawEndPos
   -- info trees and linters cost time; they go only when nothing can turn a warning into a
   -- verdict, i.e. the source neither guards messages nor makes warnings errors
-  let fast := !hasSub "#guard_msgs" src && !hasSub "warningAsError" src
-  let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
-    (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast }, s + b.utf8ByteSize + 1))
-    ((#[] : Array Lay), header.utf8ByteSize)
+  let fast := si.all fun x => !hasSub "#guard_msgs" x.b && !hasSub "warningAsError" x.b
   -- a module that `import all`s a spliced one reaches its private names: only one shared module has them
-  let sl := if si.any (·.im.any fun i => i.importAll && inSet.contains i.module.toString) then #[] else lay
+  let one := si.any (·.im.any fun i => i.importAll && inSet.contains i.module.toString)
+  -- files that do not import each other must not see each other's names: a source per killer
+  -- that no other killer imports
+  let part (ms : List String) := t :: (topo g ms).filter (· != t)
+  let ks := (seeds.drop 1).filter inSet.contains
+  let top := ks.filter fun k => !ks.any fun x => x != k && (below g x).contains k
+  let ps := if one then [part inSet] else (top.map fun k => part (inSet.filter (below g k).contains)).eraseDups
+  let ps := if ps.isEmpty then [[t]] else ps.mergeSort (·.length ≤ ·.length)
   let name := files.head!
-  let ic := Parser.mkInputContext src name
-  let (_, env, mpst) ← imp ic
+  let mk (ms : List String) : C :=
+    let so := ms.filterMap fun m => g.find? (·.m == m)
+    let bs := so.map (·.b)
+    let src := header ++ "\n".intercalate bs
+    let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
+      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast }, s + b.utf8ByteSize + 1))
+      ((#[] : Array Lay), header.utf8ByteSize)
+    { src, ic := Parser.mkInputContext src name, lay, sl := if one then #[] else lay }
+  let c0 := mk ps.head!
+  let (_, env, mpst) ← imp c0.ic
+  let c0 := c0.skip env
   let t0 ← IO.monoMsNow
-  let (sn, tm) ← boot ic env mpst fast sl
+  let (sn, tm) ← boot c0.ic env mpst fast c0.sl
+  let fin ← baseline c0 sn
+  -- the first command after the target; none without another file or when `#exit` ends the target
+  let k := c0.lay[1]?.bind fun l => sn.pop.findIdx? (l.s ≤ ·.parserState.pos)
+  let mut cs := #[{ c0 with sn, tm, n := fin.commands.size }]
+  if let some k := k then
+    let some st := sn[k]? | throw <| IO.userError "empty baseline"
+    for ms in ps.tail do
+      let c := (mk ms).skip env
+      let (sn, tm) ← trail false c.sl c.ic { st with parserState.pos := c.b } (sn.take k) (tm.take k)
+      cs := cs.push { c with sn, tm, n := (← baseline c sn).commands.size }
   let baseMs := (← IO.monoMsNow) - t0
-  let some fin := sn.back? | throw <| IO.userError "empty baseline"
-  if fin.commandState.messages.hasErrors then
-    IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
-    for m in fin.commandState.messages.toList do
-      if m.severity == .error then
-        let l := locate lay (ic.fileMap.ofPosition m.pos)
-        IO.eprintln (← (l.elim m fun x => { m with fileName := modPath x.m, pos := x.p }).toString)
-    throw <| IO.userError "refusing to run: fix the baseline first"
-  let cmds := fin.commands
-  let rcs ← resolvers src fin.commandState.env sn cmds sl
-  let all := siteList o src cmds fEnd rcs
+  -- the environment where the target ends: what is a namespace in it must not depend on a killer
+  let et := ((k.bind (sn[·]?)).getD fin).commandState.env
+  let rcs ← resolvers c0.src et sn fin.commands c0.sl
+  let all := siteList o c0.src fin.commands fEnd rcs
   if all.isEmpty then noSites
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
-  if !aligned sn fin.commands then
-    throw <| IO.userError "baseline commands do not line up with their states"
-  let d := deps sn fin.commandState.env fin.commands
-  let lz ← lazies sl ic sn fin d
   let ix := ixOf sn
-  let mut ts : Std.HashMap Nat (Array Bool) := {}
-  for s in sites do
-    if !ts.contains (ix s.p) then ts := ts.insert (ix s.p) (tests d (ix s.p))
-  if o.verbose then say o s!"baseline elaborates in {baseMs}ms, {lz.count true} proofs deferred\n\n"
-  let verdict (i : Nat) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
+  cs ← cs.mapM fun c => do
+    let some fin := c.sn.back? | throw <| IO.userError "empty baseline"
+    if !aligned c.sn fin.commands then
+      throw <| IO.userError "baseline commands do not line up with their states"
+    let d := deps c.sn fin.commandState.env fin.commands
+    let lz ← lazies c.sl c.ic c.sn fin d
+    let mut ts : Std.HashMap Nat (Array Bool) := {}
+    for s in sites do
+      if !ts.contains (ix s.p) then ts := ts.insert (ix s.p) (tests d (ix s.p))
+    return { c with lz, ts }
+  let some h := cs[0]? | throw <| IO.userError "empty baseline"
+  -- the target is elaborated once for every source, so a proof of it is sorried only if all allow it
+  let lz := k.elim h.lz fun k => (Array.range k).map fun j => cs.all (·.lz.getD j false)
+  if o.verbose then
+    let n := k.elim 0 fun k => cs.foldl (fun n c => n + (c.lz.extract k c.lz.size).count true) 0
+    say o s!"baseline elaborates in {baseMs}ms, {lz.count true + n} proofs deferred\n\n"
+  let verdict (i : Nat) (lay : Array Lay) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
       (fs : Frontend.State) : V :=
-    if !fs.commandState.messages.hasErrors then ⟨.survived, {}⟩
-    else
-      let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
-      let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
-      ⟨if fs.commands.size == i + 1 then .stillborn else .killed, w⟩
+    let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
+    let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
+    ⟨if fs.commands.size == i + 1 then .stillborn else .killed, w⟩
   let jn ← jr.mapM fun (h, s) => do
     let z ← if s.z == 0 then IO.monoMsNow else pure s.z
     put h (.mkObj [("b", baseMs), ("t", tag), ("n", sites.size), ("z", z)])
     return (h, { s with z })
-  drive o tag jobs src lay sites jn fun { p, q, r, .. } => do
-    let msrc := String.Pos.Raw.extract src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract src q src.rawEndPos
-    let ic2 := Parser.mkInputContext msrc name
-    let l2 := moved sl p q r
+  drive o tag jobs h.src h.lay sites jn fun { p, q, r, .. } => do
     let i := ix p
-    let vd := verdict i ic2 p q r
     let some st := sn[i]? | return ⟨.crashed, {}⟩
-    let (fs, sts) ← defer l2 ic2 (lz.setIfInBounds i false) i st #[]
-    if fs.commandState.messages.hasErrors then return vd fs
-    -- a mutant that splits into other commands makes the deferral map meaningless
-    if fs.commands.size != fin.commands.size then return vd (← defer l2 ic2 #[] i st #[]).1
-    let t := ts.getD i #[]
-    let ord := ((sts.filter fun (j, _) => t.getD j true).map fun (j, s) => (tm.getD j 0, s)).qsort
-      (·.1 < ·.1)
-    for (_, s) in ord do
-      let (_, s') ← step l2 ic2 s false
-      if s'.commandState.messages.hasErrors then return vd s'
-    return ⟨.survived, {}⟩
+    let mu (c : C) :=
+      let msrc := String.Pos.Raw.extract c.src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract c.src q c.src.rawEndPos
+      let b : String.Pos.Raw := ⟨c.b.byteIdx + r.utf8ByteSize - (q.byteIdx - p.byteIdx)⟩
+      (c, Parser.mkInputContext msrc name, moved c.sl p q r, b)
+    let mh := mu h
+    let ms := #[mh] ++ (cs.extract 1 cs.size).map mu
+    let (_, ic0, l0, _) := mh
+    let e := k.bind fun _ => (moved h.lay p q r)[1]?.map (·.s)
+    -- `z` defers proofs; `none`: the mutant splits into other commands, which makes the deferral
+    -- map meaningless
+    let judge (z : Bool) : IO (Option V) := do
+      let (done, s, sts) ← defer l0 ic0 (if z then lz.setIfInBounds i false else #[]) i st #[] e
+      if s.commandState.messages.hasErrors then return some (verdict i h.lay ic0 p q r s)
+      if z && s.commands.size != (if done then h.n else k.getD 0) then return none
+      let mut ps := (sts.filter fun (j, _) => cs.any (·.tests i j)).map fun (j, s) =>
+        (h.tm.getD j 0, h.lay, ic0, l0, s)
+      if !done then
+        for (c, ic2, l2, b) in ms do
+          let (_, s', sts) ← defer l2 ic2 (if z then c.lz else #[]) (k.getD 0) { s with parserState.pos := b } #[]
+          if s'.commandState.messages.hasErrors then return some (verdict i c.lay ic2 p q r s')
+          if z && s'.commands.size != c.n then return none
+          ps := ps ++ (sts.filter fun (j, _) => c.tests i j).map fun (j, s) => (c.tm.getD j 0, c.lay, ic2, l2, s)
+      for (_, lay, ic2, l2, s) in ps.toList.mergeSort (·.1 ≤ ·.1) do
+        let (_, s') ← step l2 ic2 s false
+        if s'.commandState.messages.hasErrors then return some (verdict i lay ic2 p q r s')
+      return some ⟨.survived, {}⟩
+    if let some v ← judge true then return v
+    return (← judge false).getD ⟨.crashed, {}⟩
 
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
