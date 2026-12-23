@@ -38,7 +38,7 @@ A run is complete if it exits with 0; the number of records then equals the sum 
 - `-v`/`--verbose` shows progress: the site count, the baseline time, the number of deferred proofs, `[i/N]`, and a running tally with a measured ETA. Off by default. Mutants are judged by 4 workers in a child process that the tool starts from itself and watches, so lines arrive as mutants finish; `i` is the site, the same in every run.
 - `--json` prints the verdicts as JSON lines, see [JSON](#json). Off by default.
 - `--include-def P,..` / `--exclude-def P,..` mutate only defs whose names contain one of the substrings / skip such defs. Unset by default.
-- `--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `operands`, `body`, `odl`, `mnr`, `cbr`, `cbe`, `unary`, `sdl`, `fdl`, `sib`, `adl`, `ldl`. Unset by default.
+- `--ops O,..` / `--no-ops O,..` mutate only these operator classes / skip them. Names: the operators from the swap table plus `lit`, `ident`, `flip`, `args`, `operands`, `body`, `odl`, `mnr`, `cbr`, `cbe`, `unary`, `sdl`, `fdl`, `sib`, `adl`, `ldl`, `dif`, `mca`, `unw`, `edl`. Unset by default.
 - `--sample N` and `--seed S` mutate a deterministic random subset of N sites; the summary then says which sample it was. Off by default.
 - `--shard I/N` mutates only sites `i % N == I`, so N processes can run disjoint slices in parallel; concatenate their output. Off by default.
 - `--disk` judges each mutant by a real build instead of in memory, see [Default mode and `--disk`](#default-mode-and---disk). Slower: every mutant rebuilds the path. Off by default.
