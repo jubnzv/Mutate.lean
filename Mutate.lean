@@ -997,16 +997,35 @@ def drive (o : Opts) (tag : String) (w : Nat) (src : String) (lay : Array Lay) (
   if jn.isNone then tot o tag (← tal.get)
 
 def argv : IO (Option (Array String)) := do
+  let .ok true := (← (IO.Process.output { cmd := "sh", args := #["-c", ""] }).toBaseIO).map (·.exitCode == 0)
+    | return none
   let some s := ((← (IO.FS.readBinFile "/proc/self/cmdline").toBaseIO).toOption).bind String.fromUTF8?
     | return none
   let xs := (s.splitOn "\x00").toArray.pop
   return if xs.size < 2 then none else some (xs.extract 1 xs.size)
 
+-- the compiler's recursion on a large `match` nearly fills 8 MB and the interpreted tool on top of it
+-- goes over; Lean has no `setrlimit`, so the elaborating process is `exec`ed by a shell that has it
+def deep (a : Array String) (p : String) : IO IO.Process.SpawnArgs := do
+  let c := "s=$(ulimit -S -s); export MUTATE_S=$s; [ $s = unlimited ] || [ $s -ge 262144 ] || " ++
+    "ulimit -S -s 262144 2>/dev/null || ulimit -S -s $(ulimit -H -s) 2>/dev/null; exec \"$0\" \"$@\""
+  return { cmd := "sh", args := #["-c", c, (← IO.appPath).toString] ++ a, env := #[("MUTATE_J", some p)] }
+
+-- `--disk`: the child owns the target and restores it, so a signal sent to us alone is passed on by
+-- `kill`; `Child.kill` would leave the mutant in the file
+def relay (a : Array String) : IO UInt32 := do
+  let ss ← [(1 : Int32), 2, 15].mapM fun n => do
+    let s ← Std.Internal.UV.Signal.mk n true
+    return (n, ← s.next)
+  let ch ← IO.Process.spawn (← deep a "")
+  for (n, x) in ss do
+    discard <| IO.mapTask (prio := .dedicated) (t := x.result?) fun _ =>
+      discard (IO.Process.output { cmd := "sh", args := #["-c", s!"kill -{n} {ch.pid}"] }).toBaseIO
+  ch.wait
+
 partial def sup (o : Opts) (p : String) (r w : IO.FS.Handle) (a : Array String) (s : J) (pe : String) :
     IO UInt32 := do
-  let ch ← IO.Process.spawn
-    { cmd := (← IO.appPath).toString, args := a, env := #[("MUTATE_J", some p)], stdin := .piped,
-      setsid := true }
+  let ch ← IO.Process.spawn { ← deep a p with stdin := .piped, setsid := true }
   let m := s.d.size + s.u.size
   let rec poll (s : J) (pe : String) : IO (J × String × UInt32 × Array Nat) := do
     IO.sleep 200
@@ -1072,12 +1091,14 @@ def trap (g : G) (path : String) (raw : String) : IO Unit :=
       (IO.Process.forceExit c : IO Unit)
 
 -- `e` is the monotonic time past which the group is killed, `setsid` makes `kill` reach the `lean`
--- that lake started; the output of a killed build is dropped, its readers may never see an EOF
+-- that lake started; the output of a killed build is dropped, its readers may never see an EOF;
+-- `MUTATE_S` is the stack limit the tool was started with, the build must not see the raised one
 partial def lakeBuild (g : G) (m : String) (e : Option Nat) : IO (UInt32 × String) := do
+  let (x, a) := if (← IO.getEnv "MUTATE_S").isSome
+    then ("sh", #["-c", "ulimit -S -s $MUTATE_S; exec lake build \"$0\"", m]) else ("lake", #["build", m])
   let c ← g.lock do
     let c ← IO.Process.spawn
-      { cmd := "lake", args := #["build", m], stdin := .null, stdout := .piped, stderr := .piped,
-        setsid := true }
+      { cmd := x, args := a, stdin := .null, stdout := .piped, stderr := .piped, setsid := true }
     g.k.set (some c.kill)
     return c
   let o ← IO.asTask c.stdout.readToEnd .dedicated
@@ -1273,12 +1294,13 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
 unsafe def main (args : List String) : IO Unit := do
   Lean.enableInitializersExecution
   let o ← IO.ofExcept (parseArgs args {})
-  let jf ← if o.disk then pure none else IO.getEnv "MUTATE_J"
-  if !o.disk && jf.isNone then
+  let e ← IO.getEnv "MUTATE_J"
+  if e.isNone then
     if let some a ← argv then
-      let c ← supervise o a
+      let c ← if o.disk then relay a else supervise o a
       if c != 0 then IO.Process.exit c.toUInt8
       return
+  let jf := if o.disk then none else e
   let some p := jf | run o none
   -- the supervisor never writes to our stdin: it reads EOF exactly when the supervisor is gone,
   -- even killed, and then nothing may be left running (a mutant can hold every thread forever).
