@@ -161,7 +161,8 @@ def mca (src : String) (rc : Name → Bool) (c : Option Nat) (ds as : Array Synt
     if let #[d] := ds then
       let ps := (a.getArg 1).getSepArgs
       if let #[x] := (ps[0]?.map (·.getSepArgs)).getD #[] then
-        if ps.size == 1 && x.getId matches .str .anonymous _ && !rc x.getId && mn #[x.getId] b && !mn hs b then
+        if ps.size == 1 && x.getId matches .str .anonymous _ && !rc x.getId && mn #[x.getId] b && !mn hs b &&
+            ext src (a.getArg 1) != g b then
           r := r.push do
             let e ← ext src (d.getArg 1)
             let v ← ext src x
