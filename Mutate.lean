@@ -27,7 +27,7 @@ def odlK : List Name :=
 def unK : List Name := [`«term!_»,`«term¬_»,`«term-_»]
 
 def opTags : List String :=
-  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body","odl","mnr","cbr","cbe","unary"]
+  (swaps.map (·.2.1)) ++ ["lit","ident","flip","args","operands","body","odl","mnr","cbr","cbe","unary","sdl","fdl","sib","adl","ldl"]
 
 def ext (src : String) (x : Syntax) : Option String :=
   match x.getPos?, x.getTailPos? with
@@ -60,8 +60,20 @@ structure Edit where
   r : String
   deriving Inhabited
 
+def dl (xs : Array Syntax) (i : Nat) : Option (String.Pos.Raw × String.Pos.Raw) := do
+  let x ← xs[i]?
+  match xs[i + 1]? with
+  | some y => return (← x.getPos?, ← y.getPos?)
+  | none => guard (i > 0); return (← (← xs[i - 1]?).getTailPos?, ← x.getTailPos?)
+
 partial def collect (src : String) (rc : Name → Bool) (s : Syntax) : Array Edit := Id.run do
   let mut acc := #[]
+  let shd (d : Syntax) : Bool :=
+    let a := d.isOfKind ``Lean.Parser.Term.doIdDecl
+    let x := if a then d.getArg 0
+      else if d.isOfKind ``Lean.Parser.Term.letIdDecl && (d.getArg 1).getNumArgs == 0 then (d.getArg 0).getArg 0
+      else .missing
+    x.getId matches .str .anonymous _ && ((d.getArg (if a then 3 else 4)).find? (·.getId.getRoot == x.getId)).isSome
   for a in s.getArgs do acc := acc ++ collect src rc a
   if let some (_, tag, rs) := swaps.find? (·.1 == s.getKind) then
     if s.getArgs.size > 1 then
@@ -124,6 +136,48 @@ partial def collect (src : String) (rc : Name → Bool) (s : Syntax) : Array Edi
         if let (some p, some q, some ta, some tb, some wb) :=
             (a.getPos?, a.getTailPos?, ext src a, ext src b, wrap src b) then
           if ta != tb then acc := acc.push ⟨"cbr", p, q, wb⟩
+    let as := (s.getArg 0).getArgs
+    let ca (h : Bool) (a : Syntax) := (a.getArg 1).getSepArgs.all (·.getSepArgs.all fun t =>
+      t.isOfKind ``Lean.Parser.Term.hole || !h && t.getId matches .str .anonymous _ && !rc t.getId)
+    if as.size > 1 && as.any (ca false) then
+      for i in [0:as.size] do
+        if !ca false as[i]! && !(as[i + 1]?.any (ca true)) then
+          if let some (p, q) := dl as i then acc := acc.push ⟨"adl", p, q, ""⟩
+        let al := (as[i]!.getArg 1).getSepArgs
+        if al.size > 1 then
+          for j in [0:al.size] do
+            if let some (p, q) := dl al j then acc := acc.push ⟨"adl", p, q, ""⟩
+  if s.isOfKind ``Lean.Parser.Term.doSeqIndent || s.isOfKind ``Lean.Parser.Term.doSeqBracketed then
+    let is := (s.getArg (if s.isOfKind ``Lean.Parser.Term.doSeqIndent then 0 else 1)).getArgs
+    for i in [0:is.size] do
+      let e := is[i]!.getArg 0
+      let k := e.getKind
+      let c := k == ``Lean.Parser.Term.doUnless ||
+        k == ``Lean.Parser.Term.doIf && (e.getArg 4).getNumArgs == 0 && (e.getArg 5).getNumArgs == 0
+      let o := if c || k == ``Lean.Parser.Term.doExpr ||
+          k == ``Lean.Parser.Term.doLetArrow && ((e.getArg 3).getArg 0).isOfKind ``Lean.Parser.Term.hole then "sdl"
+        else if (e.getArg 1).getNumArgs == 0 && (k == ``Lean.Parser.Term.doLet && shd ((e.getArg 3).getArg 0) ||
+          k == ``Lean.Parser.Term.doLetArrow && shd (e.getArg 3)) then "ldl"
+        else ""
+      if o != "" && i + 1 < is.size then
+        if let some (p, q) := dl is i then acc := acc.push ⟨o, p, q, ""⟩
+      else if c then
+        if let (some p, some q) := (e.getPos?, e.getTailPos?) then acc := acc.push ⟨"sdl", p, q, "pure ()"⟩
+  if s.isOfKind ``Lean.Parser.Term.let && shd ((s.getArg 2).getArg 0) then
+    if let (some p, some q, some b) := (s.getPos?, s.getTailPos?, ext src (s.getArg 4)) then
+      acc := acc.push ⟨"ldl", p, q, b⟩
+  if s.isOfKind ``Lean.Parser.Term.structInst && (s.getArg 1).getNumArgs > 0 then
+    let ss := ((s.getArg 1).getArg 0).getSepArgs
+    let fs := ((s.getArg 2).getArg 0).getSepArgs
+    for i in [0:fs.size] do
+      let f := fs[i]!
+      let v := ext src (((f.getArg 1).getArg 2).getArg 2)
+      if !ss.any fun x => v.isSome && v == (do pure s!"{← ext src x}.{← ext src (f.getArg 0)}") then
+        if fs.size > 1 then
+          if let some (p, q) := dl fs i then acc := acc.push ⟨"fdl", p, q, ""⟩
+        else if ss.size == 1 then
+          if let (some p, some q, some w) := (s.getPos?, s.getTailPos?, wrap src ss[0]!) then
+            acc := acc.push ⟨"fdl", p, q, w⟩
   return acc
 
 def isDef (c : Syntax) : Bool :=
@@ -155,6 +209,52 @@ def bodyVals (src : String) (b : Syntax) : Array Edit := Id.run do
   else if b.isOfKind ``Lean.Parser.Command.declValEqns then
     if let (some p, some q) := (b.getPos?, b.getTailPos?) then
       for c in vals do acc := acc.push ⟨"body", p, q, ":= " ++ c⟩
+  return acc
+
+partial def pvars (rc : Name → Bool) (t : Syntax) : Array Syntax :=
+  if t.getId matches .str .anonymous _ then (if rc t.getId then #[] else #[t])
+  else if t.isOfKind ``Lean.Parser.Term.dotIdent then #[]
+  else if t.isOfKind ``Lean.Parser.Term.namedArgument then pvars rc (t.getArg 3)
+  else if [``Lean.Parser.Term.typeAscription, ``Lean.Parser.Term.explicitBinder, ``Lean.Parser.Term.implicitBinder,
+      ``Lean.Parser.Term.strictImplicitBinder, ``Lean.Parser.Term.instBinder].contains t.getKind then pvars rc (t.getArg 1)
+  else t.getArgs.flatMap (pvars rc)
+
+def sib (rc : Name → Bool) (m : Syntax) (bs : Array Syntax) : Array Edit := Id.run do
+  let k0 := [``Lean.Parser.Term.letIdDecl, ``Lean.Parser.Term.letEqnsDecl, ``Lean.Parser.Term.letPatDecl,
+    ``Lean.Parser.Term.letIdDeclNoBinders, ``Lean.Parser.Term.doIdDecl, ``Lean.Parser.Term.doPatDecl,
+    ``Lean.Parser.Term.matchDiscr, ``Lean.Parser.Term.doIfProp, ``Lean.Parser.Term.doForDecl, ``Lean.Parser.Term.basicFun]
+  let k1 := [``Lean.Parser.Term.letIdDecl, ``Lean.Parser.Term.letEqnsDecl, ``Lean.Parser.Term.doForDecl,
+    ``Lean.Parser.Term.matchAlt, ``Lean.Parser.Term.doIfLet, `termDepIfThenElse]
+  let mut d := ((m.find? fun s => s.isOfKind ``Lean.Parser.Command.declSig ||
+    s.isOfKind ``Lean.Parser.Command.optDeclSig).map (pvars rc <| ·.getArg 0)).getD #[]
+  let mut x : Std.HashSet Nat := {}
+  for b in bs do
+    for s in b.topDown do
+      if k0.contains s.getKind then d := d ++ pvars rc (s.getArg 0)
+      if k1.contains s.getKind then d := d ++ pvars rc (s.getArg 1)
+      if s.isOfKind ``Lean.Parser.Term.doLetElse then d := d ++ pvars rc (s.getArg 3)
+      if s.isOfKind `termIfLet then d := d ++ pvars rc (s.getArg 2)
+      if s.isOfKind ``Lean.Parser.Term.namedArgument then x := x.insert ((s.getArg 1).getPos?.getD 0).byteIdx
+      if s.isOfKind ``Lean.Parser.Term.structInstLVal || s.isOfKind ``Lean.Parser.Term.dotIdent then
+        for t in s.topDown do x := x.insert (t.getPos?.getD 0).byteIdx
+  let st (n : String) : String := Id.run do
+    let f (t : String) := (t.dropEndWhile fun c => c == '\'' || c.isDigit || ('₀' ≤ c && c ≤ '₉')).toString
+    let mut t := f n
+    while t.endsWith "Star" do t := (t.dropEnd 4).toString
+    return f t
+  let ds := d.filterMap fun t => match t.getId, t.getPos? with
+    | .str .anonymous n, some p => some (t.getId, st n, p)
+    | _, _ => none
+  for t in ds do x := x.insert t.2.2.byteIdx
+  let mut acc := #[]
+  for b in bs do
+    for s in b.topDown do
+      if let (.str .anonymous n, some p, some q) := (s.getId, s.getPos?, s.getTailPos?) then
+        if !x.contains p.byteIdx && ds.any (·.1 == s.getId) then
+          let u := st n
+          let c := ds.filter fun (y, v, r) => y != s.getId && v == u && u != "" && r < p
+          let ys := (c.qsort (·.2.2 > ·.2.2)).foldl (fun a t => if a.contains t.1 || a.size == 2 then a else a.push t.1) #[]
+          for y in ys do acc := acc.push ⟨"sib", p, q, y.toString⟩
   return acc
 
 partial def endsProp (t : Syntax) : Bool :=
@@ -759,9 +859,9 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
           for m in members c do
             let nm := cName m
             if keepDef o (nm.getD "?") && !isSpec m then
-              for b in bodies m do
-                for e in collect src r b ++ bodyVals src b do
-                  if keepOp o e.o then sites := sites.push { toEdit := e, d := nm }
+              let bs := bodies m
+              for e in bs.flatMap (fun b => collect src r b ++ bodyVals src b) ++ sib r m bs do
+                if keepOp o e.o then sites := sites.push { toEdit := e, d := nm }
   return sites
 
 def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
