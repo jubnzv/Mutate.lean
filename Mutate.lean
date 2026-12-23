@@ -178,12 +178,23 @@ def mca (src : String) (rc : Name → Bool) (c : Option Nat) (ds as : Array Synt
 def unwX : List String :=
   ["id","pure","return","some","Option.some",".some","Except.ok",".ok","Except.error",".error","throw","toString","repr","flip"]
 
+def pk : List Name := [``Lean.Parser.Term.paren, ``Lean.Parser.Term.tuple, ``Lean.Parser.Term.typeAscription]
+
+partial def cd (s : Syntax) : Bool :=
+  s.isOfKind ``Lean.Parser.Term.cdot || !pk.contains s.getKind && s.getArgs.any cd
+
+partial def nt (a : Syntax) : Bool :=
+  let x := a.getArg 1
+  a.isOfKind ``Lean.Parser.Term.fun || a.isOfKind ``Lean.Parser.Term.dotIdent ||
+  a.isOfKind ``Lean.Parser.Term.tuple && x.getNumArgs == 0 || pk.contains a.getKind && a.getArgs.any cd ||
+  a.isOfKind ``Lean.Parser.Term.paren && nt x || a.isOfKind ``Lean.Parser.Term.typeAscription && x.isOfKind ``Lean.Parser.Term.fun
+
 def unw (src : String) (s : Syntax) : Option String := do
   let f := s.getArg 0
   let a ← (s.getArg 1).getArgs.back?
   guard (f.isIdent || f.isOfKind ``Lean.Parser.Term.dotIdent || f.isOfKind ``Lean.Parser.Term.proj)
   guard !(unwX.contains (← ext src f))
-  guard !([``Lean.Parser.Term.namedArgument, ``Lean.Parser.Term.ellipsis, ``Lean.Parser.Term.do, ``Lean.Parser.Term.fun,
+  guard !(nt a || [``Lean.Parser.Term.namedArgument, ``Lean.Parser.Term.ellipsis, ``Lean.Parser.Term.do,
     numLitKind, strLitKind, charLitKind, scientificLitKind, ``Lean.Parser.Term.hole, ``Lean.Parser.Term.syntheticHole,
     ``Lean.Parser.Term.sorry].contains a.getKind)
   let t ← ext src a
