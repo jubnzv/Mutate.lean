@@ -89,13 +89,13 @@ def sq (x : Syntax) : Syntax :=
   if x.isOfKind ``Lean.Parser.Term.doSeqBracketed then x.getArg 1 else x.getArg 0
 
 -- a doSeq spliced at column `c`: its later lines move with the first, left deeper they would
--- parse as arguments of the line before
-def rei (src : String) (c : Nat) (x : Syntax) : Option String := do
+-- parse as arguments of the line before. `v`: it is the right-hand side of `←`, which takes one element
+def rei (src : String) (c : Nat) (x : Syntax) (v : Bool) : Option String := do
   let x := sq x
   let t ← ext src x
   let b := col src (← x.getPos?)
   let ls := t.splitOn "\n"
-  return "\n".intercalate (ls.head! :: ls.tail.map fun l =>
+  return (if v && x.getArgs.size > 1 then "do\n".pushn ' ' c else "") ++ "\n".intercalate (ls.head! :: ls.tail.map fun l =>
     let s := l.toList
     let n := (s.takeWhile (· == ' ')).length
     if n == s.length then "" else String.ofList (List.replicate (c + n - min n b) ' ' ++ s.drop n))
@@ -108,11 +108,11 @@ def ex (src : String) (x : Syntax) : Bool :=
       e.isOfKind ``Lean.Parser.Term.doExpr && ((ext src e).getD "").startsWith "throw"
   | none => false
 
-def dif (src : String) (rc : Name → Bool) (e : Syntax) (l : Bool) : Array Edit := Id.run do
+def dif (src : String) (rc : Name → Bool) (e : Syntax) (l v : Bool) : Array Edit := Id.run do
   let (some p, some q) := (e.getPos?, e.getTailPos?) | return #[]
   if e.isOfKind ``Lean.Parser.Term.doUnless then
     if !l && ex src (e.getArg 3) then return #[]
-    return (rei src (col src p) (e.getArg 3)).toArray.map fun x => ⟨"dif", p, q, x⟩
+    return (rei src (col src p) (e.getArg 3) v).toArray.map fun x => ⟨"dif", p, q, x⟩
   if !e.isOfKind ``Lean.Parser.Term.doIf then return #[]
   let c := col src p
   let gs := (e.getArg 4).getArgs
@@ -128,10 +128,10 @@ def dif (src : String) (rc : Name → Bool) (e : Syntax) (l : Bool) : Array Edit
   if eq 0 then return #[]
   let mut r : Array Edit := #[]
   if !mn (vs cs[0]!) bs[0]! && !(z.isNone && !l && ex src bs[0]!) then
-    if let some x := rei src c bs[0]! then r := r.push ⟨"dif", p, q, x⟩
+    if let some x := rei src c bs[0]! v then r := r.push ⟨"dif", p, q, x⟩
   if let some z := z then
     if !mn (cs.flatMap hv) z then
-      if let some x := rei src c z then r := r.push ⟨"dif", p, q, x⟩
+      if let some x := rei src c z v then r := r.push ⟨"dif", p, q, x⟩
   for j in [1:bs.size] do
     let g := gs[j - 1]!
     if !eq j then
@@ -146,10 +146,10 @@ def dif (src : String) (rc : Name → Bool) (e : Syntax) (l : Bool) : Array Edit
           r := r.push ⟨"dif", a, q, "else" ++ String.Pos.Raw.extract src b u⟩
   return r.foldl (fun a x => if a.any fun y => y.p == x.p && y.q == x.q && y.r == x.r then a else a.push x) #[]
 
-def mca (src : String) (rc : Name → Bool) (c : Option Nat) (ds as : Array Syntax) : Array String := Id.run do
+def mca (src : String) (rc : Name → Bool) (c : Option Nat) (ds as : Array Syntax) (v : Bool) : Array String := Id.run do
   if as.size < 2 then return #[]
   let f (x : Syntax) := match c with
-    | some c => rei src c x
+    | some c => rei src c x v
     | none => wrap src x
   let hs := ds.filterMap fun d => let h := (d.getArg 0).getArg 0; if h.isIdent then some h.getId else none
   let g (x : Syntax) := ext src (if c.isSome then sq x else x)
@@ -165,10 +165,12 @@ def mca (src : String) (rc : Name → Bool) (c : Option Nat) (ds as : Array Synt
             ext src (a.getArg 1) != g b then
           r := r.push do
             let e ← ext src (d.getArg 1)
-            let v ← ext src x
+            let n ← ext src x
             match c with
-            | some c => return s!"let {v} := {e}\n{"".pushn ' ' c}{← rei src c b}"
-            | none => return s!"(let {v} := {e}; {← ext src b})"
+            | some c =>
+              let s := s!"let {n} := {e}\n{"".pushn ' ' c}{← rei src c b false}"
+              return if v then "do\n".pushn ' ' c ++ s else s
+            | none => return s!"(let {n} := {e}; {← ext src b})"
       if (ext src (a.getArg 1)).isSome && ext src (a.getArg 1) == g b then
         r := r.push (if c.isSome then ext src (d.getArg 1) else wrap src (d.getArg 1))
   return r.foldl (fun a x => match x with
@@ -264,7 +266,7 @@ partial def collect (src : String) (rc : Name → Bool) (s : Syntax) : Array Edi
     if s.isOfKind ``Lean.Parser.Term.pipeProj then
       if let some r := wrap src (s.getArg 0) then acc := acc.push ⟨"mnr", p, q, r⟩
     if s.isOfKind ``Lean.Parser.Term.match && (s.getArg 2).getNumArgs == 0 then
-      for r in mca src rc none (s.getArg 3).getSepArgs ((s.getArg 5).getArg 0).getArgs do acc := acc.push ⟨"mca", p, q, r⟩
+      for r in mca src rc none (s.getArg 3).getSepArgs ((s.getArg 5).getArg 0).getArgs false do acc := acc.push ⟨"mca", p, q, r⟩
     if k == `termIfLet && n > 8 then
       if let (some a, some b) := (wrap src (s.getArg 6), wrap src (s.getArg 8)) then
         if a != b then
@@ -314,11 +316,16 @@ partial def collect (src : String) (rc : Name → Bool) (s : Syntax) : Array Edi
       let k := e.getKind
       let c := k == ``Lean.Parser.Term.doUnless || k == ``Lean.Parser.Term.doFor ||
         k == ``Lean.Parser.Term.doIf && (e.getArg 4).getNumArgs == 0 && (e.getArg 5).getNumArgs == 0
-      acc := acc ++ dif src rc e (i + 1 == is.size)
-      if k == ``Lean.Parser.Term.doMatch && (e.getArg 3).getNumArgs == 0 then
-        if let (some p, some q) := (e.getPos?, e.getTailPos?) then
-          for r in mca src rc (some (col src p)) (e.getArg 4).getSepArgs ((e.getArg 6).getArg 0).getArgs do
-            acc := acc.push ⟨"mca", p, q, r⟩
+      let h := if k == ``Lean.Parser.Term.doLetArrow then (e.getArg 3).getArg 3
+        else if k == ``Lean.Parser.Term.doReassignArrow then (e.getArg 0).getArg 3
+        else .missing
+      -- `return`, `break`, `continue` and `throw` elaborate as a right-hand side: no branch is held back there
+      for (x, l, v) in [(e, i + 1 == is.size, false), (h, true, true)] do
+        acc := acc ++ dif src rc x l v
+        if x.isOfKind ``Lean.Parser.Term.doMatch && (x.getArg 3).getNumArgs == 0 then
+          if let (some p, some q) := (x.getPos?, x.getTailPos?) then
+            for r in mca src rc (some (col src p)) (x.getArg 4).getSepArgs ((x.getArg 6).getArg 0).getArgs v do
+              acc := acc.push ⟨"mca", p, q, r⟩
       let o := if c || k == ``Lean.Parser.Term.doIf || k == ``Lean.Parser.Term.doMatch || k == ``Lean.Parser.Term.doExpr ||
           k == ``Lean.Parser.Term.doLetArrow && ((e.getArg 3).getArg 0).isOfKind ``Lean.Parser.Term.hole then "sdl"
         else if (e.getArg 1).getNumArgs == 0 && (k == ``Lean.Parser.Term.doLet && shd ((e.getArg 3).getArg 0) ||
