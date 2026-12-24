@@ -3,7 +3,7 @@
 ## Output
 The output is one line per mutant, `  <def>  <replacement>  <verdict>  <killer>` (`  <def>  -> <replacement>  survived` for a survivor), then a summary, `killed=.. survived=.. stillborn=..`, with `crashed=..` added when there is one. A clean run is `survived=0` (modulo provably-equivalent noise).
 - **killed** — some theorem/`example` now fails to elaborate => that operator is constrained. Good. The killer is the cheapest proof that fails, not the first one in the file.
-- **stillborn** — the mutant is ill-typed. Skip.
+- **stillborn** — the mutant does not parse or is ill-typed. Skip.
 - **survived** — everything still compiles with the mutated def => a coverage gap. Add an invariant.
 - **crashed** — the mutant could not be judged: it ran for more than 10 times the baseline plus 30 s (an endless loop), or it took down the process that elaborated it (stack overflow, out of memory). Neither a kill nor a gap: look at it by hand.
 

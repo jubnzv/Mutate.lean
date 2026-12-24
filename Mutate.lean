@@ -728,12 +728,20 @@ def sorried (st : Frontend.State) (b : Bool) : Frontend.State :=
   | [] => st
 
 -- one command, elaborated in the module `lay` puts it in; `z` replaces its tactic proofs of
--- propositions with sorry
+-- propositions with sorry. The elaborator drops the messages it starts with and stays silent about a
+-- command that does not parse, so the messages of the parser are put back after it ran
 def step (lay : Array Lay) (ic : Parser.InputContext) (st : Frontend.State) (z : Bool) :
     IO (Bool × Frontend.State) := do
   let st ← enter lay st
-  let (done, s) ← (Frontend.processCommand.run { inputCtx := ic }).run (if z then sorried st true else st)
-  return (done, if z then sorried s false else s)
+  let st := if z then sorried st true else st
+  let h := st.commandState.scopes.head!
+  let (c, ps, ms) := Parser.parseCommand ic
+    { env := st.commandState.env, options := h.opts, currNamespace := h.currNamespace, openDecls := h.openDecls }
+    st.parserState {}
+  let (_, s) ← ((Frontend.elabCommandAtFrontend c).run { inputCtx := ic }).run
+    { st with parserState := ps, cmdPos := st.parserState.pos, commands := st.commands.push c }
+  let s := { s with commandState.messages := ms ++ s.commandState.messages }
+  return (Parser.isTerminalCommand c, if z then sorried s false else s)
 
 -- the state before every command, then the final one, and what each command cost: a mutant forks
 -- from the state before its own command, the prefix it shares with the baseline is never
@@ -1485,11 +1493,14 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   if o.verbose then
     let n := k.elim 0 fun k => cs.foldl (fun n c => n + (c.lz.extract k c.lz.size).count true) 0
     say o s!"baseline elaborates in {baseMs}ms, {lz.count true + n} proofs deferred\n\n"
+  -- text the parser cannot take into the mutated command is reported with the command after it
   let verdict (i : Nat) (lay : Array Lay) (ic2 : Parser.InputContext) (p q : String.Pos.Raw) (r : String)
       (fs : Frontend.State) : V :=
     let x := (fs.commandState.messages.toList.find? (·.severity == .error)).map (ic2.fileMap.ofPosition ·.pos)
-    let w := who fs.commands.back? (x.getD ⟨0⟩) (x.bind (locate lay <| unshift p q r ·))
-    ⟨if fs.commands.size == i + 1 then .stillborn else .killed, w⟩
+    let y := x.map (unshift p q r)
+    let b := fs.commands.size == i + 1 || y.any fun y => sn[i + 1]?.any (y < ·.parserState.pos)
+    let w := who (if b then fs.commands[i]? else fs.commands.back?) (x.getD ⟨0⟩) (y.bind (locate lay))
+    ⟨if b then .stillborn else .killed, w⟩
   let jn ← jr.mapM fun (h, s) => do
     let z ← if s.z == 0 then IO.monoMsNow else pure s.z
     put h (.mkObj [("b", baseMs), ("t", tag), ("n", sites.size), ("z", z)])
