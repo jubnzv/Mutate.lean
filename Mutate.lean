@@ -368,6 +368,14 @@ partial def bodies (s : Syntax) : Array Syntax := Id.run do
   for a in s.getArgs do acc := acc ++ bodies a
   return acc
 
+-- termination hints and the values of `have`s: a change inside one leaves what the def computes
+partial def inert (s : Syntax) : Array Syntax :=
+  if s.isOfKind ``Lean.Parser.Termination.suffix then #[s]
+  else
+    let v := if s.isOfKind ``Lean.Parser.Term.have || s.isOfKind ``Lean.Parser.Term.doHave
+      then #[((s.getArg 2).getArg 0).getArgs.back!] else #[]
+    v ++ s.getArgs.flatMap inert
+
 def vals : List String := ["default","0","1","true","false"]
 
 -- whole-body -> constant; ill-typed swaps become stillborn, never fatal
@@ -1071,8 +1079,10 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
             let nm := cName m
             if keepDef o (nm.getD "?") && !isSpec m then
               let bs := bodies m
+              let ns := bs.flatMap inert
               for e in bs.flatMap (fun b => collect src r b ++ bodyVals src b) ++ sib r m bs do
-                if keepOp o e.o then sites := sites.push { toEdit := e, d := nm }
+                if keepOp o e.o && !ns.any (fun x => x.getPos?.any (· ≤ e.p) && x.getTailPos?.any (e.q ≤ ·)) then
+                  sites := sites.push { toEdit := e, d := nm }
   return sites
 
 def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
