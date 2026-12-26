@@ -388,7 +388,10 @@ def bodyVals (src : String) (b : Syntax) : Array Edit := Id.run do
       for c in vals do if c != orig then acc := acc.push ⟨"body", p, q, c⟩
   else if b.isOfKind ``Lean.Parser.Command.declValEqns then
     if let (some p, some q) := (b.getPos?, b.getTailPos?) then
-      for c in vals do acc := acc.push ⟨"body", p, q, ":= " ++ c⟩
+      -- the type of an equations body is a function of the matched arguments: one `_` per pattern
+      let ps := b[0][0][0][0][1][0].getArgs.size / 2 + 1
+      let f := ":= fun" ++ String.join (List.replicate ps " _") ++ " => "
+      for c in vals do acc := acc.push ⟨"body", p, q, f ++ c⟩
   return acc
 
 def sib (rc : Name → Bool) (m : Syntax) (bs : Array Syntax) : Array Edit := Id.run do
