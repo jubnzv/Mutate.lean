@@ -557,6 +557,21 @@ def moved (lay : Array Lay) (p q : String.Pos.Raw) (r : String) : Array Lay :=
 elab "matcherExt%" : term =>
   return mkConst (mkPrivateNameCore `Lean.Meta.Match.Match `Lean.Meta.Match.matcherExt)
 
+-- `e` with `f` in place of its fields that satisfy `p`, private ones included
+def upd (p : Name → Bool) (f : Expr → MetaM Expr) (e : Expr) : MetaM Expr := do
+  let t ← Meta.whnf (← Meta.inferType e)
+  let s := t.getAppFn.constName!
+  let v ← getEnv
+  let xs ← (getStructureFields v s).mapIdxM fun i n => if p n then f (.proj s i e) else pure (.proj s i e)
+  return mkAppN (mkAppN (mkConst (getStructureCtor v s).name t.getAppFn.constLevels!) t.getAppArgs) xs
+
+-- the environment without its index of declared names by user name, which holds a name once, private or
+-- not; the constants stay
+elab "unindexed%" : term =>
+  Meta.withLocalDeclD `e (mkConst ``Environment) fun e => do
+    let z := upd (· == `normalizedTrie) fun x => do Meta.mkDefault (← Meta.inferType x)
+    Meta.mkLambdaFVars #[e] (← upd (· == `asyncConstsMap) (upd (fun _ => true) z) e)
+
 -- A state about to elaborate the first command of a spliced module restarts as that module: its
 -- own private names, no namespace, open declaration, variable or section, the options it began
 -- with, nothing `local` or `scoped` of the modules before it. Every module runs one frame above
@@ -564,14 +579,15 @@ elab "matcherExt%" : term =>
 -- Lean gives equal `match`es of a module one matcher and equal auxiliary statements one lemma. Both
 -- caches start empty, so that a module gets a `match_1` and a `_proof_1` of its own: proofs tell its
 -- matcher from an equal one of another module.
--- The numeric component keeps `privateToUserName` from stripping the module off a private name: the
--- environment refuses two private declarations of one user name, as it would in one module.
+-- The main module is the name `lake` builds the file under: Lean takes `_private.<module>.0` off a
+-- private name only when every component of the module is a string. The index of declared names starts
+-- empty, so that modules can have private names that differ in the module alone.
 def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
-  let n := Name.mkNum l.m.toName 1
+  let n := l.m.toName
   let cs := st.commandState
   if cs.env.mainModule == n then return st
-  let env := matcherExt%.modifyState (cs.env.setMainModule n) fun _ => {}
+  let env := matcherExt%.modifyState (unindexed% (cs.env.setMainModule n)) fun _ => {}
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
     (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) env
@@ -1049,18 +1065,31 @@ structure C where
 
 def C.tests (c : C) (i j : Nat) : Bool := (c.ts.getD i #[]).getD j true
 
--- the parser reads over blanks and comments after a command, so a state between two files already
--- stands in the one with the next command, also past a file that has none
-def C.skip (c : C) (env : Environment) : C :=
-  match c.lay[1]? with
+-- where the first command from file `i` on starts: the parser reads over blanks and comments after a
+-- command, so a state between two files already stands in the one with the next command, also past a
+-- file that has none
+def C.at (c : C) (env : Environment) (i : Nat) : String.Pos.Raw :=
+  match c.lay[i]? with
   | some l =>
     let s := Parser.whitespace.run c.ic { env, options := {} } (Parser.getTokenTable env)
       { Parser.mkParserState c.src with pos := l.s }
-    { c with b := if s.hasError then l.s else s.pos }
-  | none => c
+    if s.hasError then l.s else s.pos
+  | none => ⟨0⟩
 
-def baseline (c : C) (sn : Array Frontend.State) : IO Frontend.State := do
-  let some fin := sn.back? | throw <| IO.userError "empty baseline"
+-- the first command of `c` past the start of file `i`; none without that file or when `#exit` ends
+-- the source before it
+def C.ix (c : C) (i : Nat) : Option Nat :=
+  c.lay[i]?.bind fun l => c.sn.pop.findIdx? (l.s ≤ ·.parserState.pos)
+
+-- `c` elaborated from file `i` on, the files before it taken from `o`, which starts with the same ones
+def C.on (c o : C) (env : Environment) (i : Nat) : IO C := do
+  let some k := o.ix i | throw <| IO.userError "empty baseline"
+  let some st := o.sn[k]? | throw <| IO.userError "empty baseline"
+  let (sn, tm) ← trail false c.sl c.ic { st with parserState.pos := c.at env i } (o.sn.take k) (o.tm.take k)
+  return { c with sn, tm, b := c.at env 1 }
+
+def baseline (c : C) : IO Frontend.State := do
+  let some fin := c.sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
     IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
     for m in fin.commandState.messages.toList do
@@ -1069,6 +1098,28 @@ def baseline (c : C) (sn : Array Frontend.State) : IO Frontend.State := do
         IO.eprintln (← (l.elim m fun x => { m with fileName := modPath x.m, pos := x.p }).toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
   return fin
+
+-- Lean refuses a private name when the environment has the public one, in the splice also when no import
+-- of the file leads to it; a public name after a private one is accepted. `(a, b)`: `b` failed on its
+-- private name because `a` declared the public one before it
+def clash (c : C) : IO (Option (String × String)) := do
+  for m in (c.sn.back?.elim [] (·.commandState.messages.toList)).filter (·.severity == .error) do
+    if let _ :: x :: _ := (← m.data.toString).splitOn "a non-private declaration `" then
+      let n := ((x.splitOn "`").headD "").toName
+      let a := (c.sn.findIdx? (·.commandState.env.contains n)).bind fun i =>
+        c.sn[i - 1]?.bind (locate c.sl ·.parserState.pos)
+      if let (some a, some b) := (a, locate c.sl (c.ic.fileMap.ofPosition m.pos)) then return some (a.m, b.m)
+  return none
+
+-- `c` with a baseline that elaborates. A file with a private name goes before the one that clashes with
+-- it, as if imported there; a pair that clashes both ways has no order and keeps the error of Lean
+partial def fit (mk : List String → C) (g : List Src) (env : Environment) (c : C) : IO C := do
+  if let some (a, b) ← clash c then
+    let g := g.map fun x => if x.m == a then { x with i := b :: x.i } else x
+    let d := mk (topo g (c.lay.toList.map (·.m)))
+    if d.lay.size == c.lay.size then
+      return ← fit mk g env (← d.on c env ((c.lay.findIdx? (·.m == a)).getD 0))
+  return { c with n := (← baseline c).commands.size }
 
 -- an edit and the def it is in, none for an anonymous `instance`
 structure Site extends Edit where
@@ -1477,19 +1528,15 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     { src, ic := Parser.mkInputContext src name, lay, sl := if one then #[] else lay }
   let c0 := mk ps.head!
   let (_, env, mpst) ← imp c0.ic
-  let c0 := c0.skip env
   let t0 ← IO.monoMsNow
   let (sn, tm) ← boot c0.ic env mpst fast c0.sl
-  let fin ← baseline c0 sn
-  -- the first command after the target; none without another file or when `#exit` ends the target
-  let k := c0.lay[1]?.bind fun l => sn.pop.findIdx? (l.s ≤ ·.parserState.pos)
-  let mut cs := #[{ c0 with sn, tm, n := fin.commands.size }]
-  if let some k := k then
-    let some st := sn[k]? | throw <| IO.userError "empty baseline"
-    for ms in ps.tail do
-      let c := (mk ms).skip env
-      let (sn, tm) ← trail false c.sl c.ic { st with parserState.pos := c.b } (sn.take k) (tm.take k)
-      cs := cs.push { c with sn, tm, n := (← baseline c sn).commands.size }
+  let c0 ← fit mk g env { c0 with sn, tm, b := c0.at env 1 }
+  let sn := c0.sn
+  let fin ← baseline c0
+  let k := c0.ix 1
+  let mut cs := #[c0]
+  if k.isSome then
+    for ms in ps.tail do cs := cs.push (← fit mk g env (← (mk ms).on c0 env 1))
   let baseMs := (← IO.monoMsNow) - t0
   -- the environment where the target ends: what is a namespace in it must not depend on a killer
   let et := ((k.bind (sn[·]?)).getD fin).commandState.env

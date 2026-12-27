@@ -51,6 +51,7 @@ By default the target and the files between it and a killer are spliced into one
 - When every spliced file is a `module`, the splice is one too, with the `public`/`meta`/`all` import modifiers kept. A body the module system hides from importers is visible in the splice.
 - When one spliced file does `import all` of another spliced file, all of them are elaborated as one module, and names, `open`s and notations leak between them.
 - Files that one killer imports together share its source and see each other's public names.
+- A `private` declaration (in a `module`, any that is not `public`) with the name of a public one that its file does not see in the real build is accepted only if its file can be elaborated before the other. The run is refused with Lean's error, ``a non-private declaration `x` has already been declared``, when two files clash this way in both directions, when the public name comes from a file outside the splice that another spliced file imports, and when it comes from a file reached only through a non-`public` import.
 - `#exit` in a file ends its source, in the target all of them.
 
 In both modes a def after `#exit` in the target is dead code and is not mutated.
