@@ -537,7 +537,8 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
   else ⟨e.byteIdx + q.byteIdx - p.byteIdx - r.utf8ByteSize⟩
 
 -- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`), the
--- options its first command starts with (`o`), whether it shares the main module of the splice (`u`)
+-- options its first command starts with (`o`), whether it shares the main module of the splice (`u`),
+-- whether it is a `module` (`k`)
 structure Lay where
   m : String
   s : String.Pos.Raw
@@ -545,6 +546,7 @@ structure Lay where
   f : FileMap
   o : Options := {}
   u : Bool := false
+  k : Bool := false
 
 def locate (lay : Array Lay) (o : String.Pos.Raw) : Option Loc :=
   (lay.findRev? (·.s ≤ o)).map fun l => ⟨l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩⟩
@@ -573,6 +575,19 @@ elab "unindexed%" : term =>
     let z := upd (· == `normalizedTrie) fun x => do Meta.mkDefault (← Meta.inferType x)
     Meta.mkLambdaFVars #[e] (← upd (· == `asyncConstsMap) (upd (fun _ => true) z) e)
 
+-- `fun f e => { e with x := f e.x }` for the structure `s`, which may have a private constructor
+elab "fld%" s:ident x:ident : term =>
+  Meta.withLocalDeclD `e (mkConst s.getId) fun e => do
+    let t ← Meta.inferType (.proj s.getId ((getStructureFields (← getEnv) s.getId).idxOf x.getId) e)
+    Meta.withLocalDeclD `f (← mkArrow t t) fun f => do
+      Meta.mkLambdaFVars #[f, e] (← upd (· == x.getId) (fun y => pure (mkApp f y)) e)
+
+elab "modChecked%" : term =>
+  return mkConst (mkPrivateNameCore `Lean.Environment `Lean.Environment.modifyCheckedAsync)
+
+def onHdr (env : Environment) (f : EnvironmentHeader → EnvironmentHeader) : Environment :=
+  modChecked% env ((fld% Lean.Kernel.Environment header) f)
+
 -- A state about to elaborate the first command of a spliced module restarts as that module: its
 -- own private names, no namespace, open declaration, variable or section, the options it began
 -- with, nothing `local` or `scoped` of the modules before it. Every module runs one frame above
@@ -584,12 +599,15 @@ elab "unindexed%" : term =>
 -- private name only when every component of the module is a string. The index of declared names starts
 -- empty, so that modules can have private names that differ in the module alone. Under `u` both stay as
 -- they are: the modules reach each other's private names.
+-- Only a `module` hides what it does not make `public` and reaches the private names of its `import all`s.
+-- `setMainModule` comes last: it also hands the environment to the realization of imported constants.
 -- `cmdPos` is where the command before started: from `s` on, that one has already entered the module.
 def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
   if !st.commands.isEmpty && l.s ≤ st.cmdPos then return st
   let cs := st.commandState
-  let env := if l.u then cs.env else unindexed% (cs.env.setMainModule l.m.toName)
+  let env := onHdr cs.env ((fld% Lean.EnvironmentHeader isModule) fun _ => l.k)
+  let env := if l.u then env.setMainModule env.mainModule else unindexed% (env.setMainModule l.m.toName)
   let env := matcherExt%.modifyState env fun _ => {}
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
@@ -796,9 +814,28 @@ partial def trail (c : Bool) (lay : Array Lay) (ic : Parser.InputContext) (st : 
   if done || (!c && s.commandState.messages.hasErrors) then return ((sn.push st).push s, tm)
   trail c lay ic s (sn.push st) tm
 
-def imp (ic : Parser.InputContext) : IO (TSyntax ``Parser.Module.header × Environment × ModuleParserState) := do
+-- `s` and what the `import all`s in `im` reach through each other
+partial def alls (env : Environment) (s : NameSet) (im : Array Import) : NameSet :=
+  im.foldl (fun s i => if !i.importAll || s.contains i.module then s else
+    alls env (s.insert i.module) (((env.getModuleIdx? i.module).bind (env.header.moduleData[·]?)).elim #[] (·.imports))) s
+
+-- Files that are no `module` see everything their imports hold and can import each other, a `module`
+-- needs to know what is public and what it has under `import all`. So everything is loaded, and the
+-- header tells the two apart.
+def impMix (im : Array Import) : IO Environment := withImporting do
+  let (_, s) ← (importModulesCore im (isExported := true)).run
+  let env ← finalizeImport s im {} (leakEnv := false) (loadExts := true) (isModule := true)
+  let a := alls env {} im
+  return onHdr env fun h =>
+    let ms := h.modules.map fun m => { m with importAll := a.contains m.module }
+    (fld% Lean.EnvironmentHeader modules) (fun _ => ms)
+      ((fld% Lean.EnvironmentHeader importAllModules) (fun _ => ms.filter (·.importAll)) h)
+
+-- `mx`: the header of a splice where only some files are a `module`
+def imp (ic : Parser.InputContext) (mx : Bool := false) :
+    IO (TSyntax ``Parser.Module.header × Environment × ModuleParserState) := do
   let (hdr, mpst, ms) ← Parser.parseHeader ic
-  let (env, ms) ← processHeader hdr {} ms ic
+  let (env, ms) ← if mx then return (hdr, ← impMix (headerToImports hdr), mpst) else processHeader hdr {} ms ic
   if ms.hasErrors then
     for m in ms.toList do IO.eprintln (← m.toString)
     throw <| IO.userError "header import failed"
@@ -1501,7 +1538,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     return
   let inSet := reachT g t
   let si := inSet.filterMap fun m => g.find? (·.m == m)
-  let isMod := si.all (·.k)
+  let isMod := si.any (·.k)
   let ls := si.foldl (fun a x => x.im.foldl (fun a i =>
     if i.module == `Init || inSet.contains i.module.toString then a else
     let l := (if isMod && i.isExported then "public " else "") ++ (if isMod && i.isMeta then "meta " else "") ++
@@ -1527,11 +1564,11 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let bs := so.map (·.b)
     let src := header ++ "\n".intercalate bs
     let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
-      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one }, s + b.utf8ByteSize + 1))
+      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one, k := x.k }, s + b.utf8ByteSize + 1))
       ((#[] : Array Lay), header.utf8ByteSize)
     { src, ic := Parser.mkInputContext src name, lay }
   let c0 := mk ps.head!
-  let (_, env, mpst) ← imp c0.ic
+  let (_, env, mpst) ← imp c0.ic (isMod && !si.all (·.k))
   let t0 ← IO.monoMsNow
   let (sn, tm) ← boot c0.ic env mpst fast c0.lay
   let c0 ← fit mk g env { c0 with sn, tm, b := c0.at env 1 }
