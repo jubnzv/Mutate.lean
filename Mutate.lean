@@ -553,10 +553,17 @@ def moved (lay : Array Lay) (p q : String.Pos.Raw) (r : String) : Array Lay :=
   lay.map fun l =>
     if q ≤ l.s then { l with s := ⟨l.s.byteIdx + r.utf8ByteSize - (q.byteIdx - p.byteIdx)⟩ } else l
 
+-- `matcherExt` is private to its module in Lean: it is reached by its mangled name
+elab "matcherExt%" : term =>
+  return mkConst (mkPrivateNameCore `Lean.Meta.Match.Match `Lean.Meta.Match.matcherExt)
+
 -- A state about to elaborate the first command of a spliced module restarts as that module: its
 -- own private names, no namespace, open declaration, variable or section, the options it began
 -- with, nothing `local` or `scoped` of the modules before it. Every module runs one frame above
 -- the bottom one of each scoped extension, which then holds only what is global.
+-- Lean gives equal `match`es of a module one matcher and equal auxiliary statements one lemma. Both
+-- caches start empty, so that a module gets a `match_1` and a `_proof_1` of its own: proofs tell its
+-- matcher from an equal one of another module.
 -- The numeric component keeps `privateToUserName` from stripping the module off a private name: the
 -- environment refuses two private declarations of one user name, as it would in one module.
 def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
@@ -564,8 +571,10 @@ def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let n := Name.mkNum l.m.toName 1
   let cs := st.commandState
   if cs.env.mainModule == n then return st
+  let env := matcherExt%.modifyState (cs.env.setMainModule n) fun _ => {}
+  let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
-    (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) (cs.env.setMainModule n)
+    (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) env
   return { st with commandState := { cs with
     env, scopes := [{ header := "", opts := l.o }], maxRecDepth := maxRecDepth.get l.o } }
 
