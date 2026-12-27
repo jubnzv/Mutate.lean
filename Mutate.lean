@@ -537,13 +537,14 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
   else ⟨e.byteIdx + q.byteIdx - p.byteIdx - r.utf8ByteSize⟩
 
 -- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`), the
--- options its first command starts with (`o`)
+-- options its first command starts with (`o`), whether it shares the main module of the splice (`u`)
 structure Lay where
   m : String
   s : String.Pos.Raw
   h : String.Pos.Raw
   f : FileMap
   o : Options := {}
+  u : Bool := false
 
 def locate (lay : Array Lay) (o : String.Pos.Raw) : Option Loc :=
   (lay.findRev? (·.s ≤ o)).map fun l => ⟨l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩⟩
@@ -581,13 +582,15 @@ elab "unindexed%" : term =>
 -- matcher from an equal one of another module.
 -- The main module is the name `lake` builds the file under: Lean takes `_private.<module>.0` off a
 -- private name only when every component of the module is a string. The index of declared names starts
--- empty, so that modules can have private names that differ in the module alone.
+-- empty, so that modules can have private names that differ in the module alone. Under `u` both stay as
+-- they are: the modules reach each other's private names.
+-- `cmdPos` is where the command before started: from `s` on, that one has already entered the module.
 def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
-  let n := l.m.toName
+  if !st.commands.isEmpty && l.s ≤ st.cmdPos then return st
   let cs := st.commandState
-  if cs.env.mainModule == n then return st
-  let env := matcherExt%.modifyState (unindexed% (cs.env.setMainModule n)) fun _ => {}
+  let env := if l.u then cs.env else unindexed% (cs.env.setMainModule l.m.toName)
+  let env := matcherExt%.modifyState env fun _ => {}
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
     (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) env
@@ -1055,7 +1058,6 @@ structure C where
   src : String
   ic : Parser.InputContext
   lay : Array Lay
-  sl : Array Lay
   b : String.Pos.Raw := ⟨0⟩
   sn : Array Frontend.State := #[]
   tm : Array Nat := #[]
@@ -1085,7 +1087,7 @@ def C.ix (c : C) (i : Nat) : Option Nat :=
 def C.on (c o : C) (env : Environment) (i : Nat) : IO C := do
   let some k := o.ix i | throw <| IO.userError "empty baseline"
   let some st := o.sn[k]? | throw <| IO.userError "empty baseline"
-  let (sn, tm) ← trail false c.sl c.ic { st with parserState.pos := c.at env i } (o.sn.take k) (o.tm.take k)
+  let (sn, tm) ← trail false c.lay c.ic { st with parserState.pos := c.at env i } (o.sn.take k) (o.tm.take k)
   return { c with sn, tm, b := c.at env 1 }
 
 def baseline (c : C) : IO Frontend.State := do
@@ -1101,14 +1103,16 @@ def baseline (c : C) : IO Frontend.State := do
 
 -- Lean refuses a private name when the environment has the public one, in the splice also when no import
 -- of the file leads to it; a public name after a private one is accepted. `(a, b)`: `b` failed on its
--- private name because `a` declared the public one before it
+-- private name because `a` declared the public one before it. Files that share a main module have none:
+-- there the public name is refused after the private one too
 def clash (c : C) : IO (Option (String × String)) := do
+  if c.lay.any (·.u) then return none
   for m in (c.sn.back?.elim [] (·.commandState.messages.toList)).filter (·.severity == .error) do
     if let _ :: x :: _ := (← m.data.toString).splitOn "a non-private declaration `" then
       let n := ((x.splitOn "`").headD "").toName
       let a := (c.sn.findIdx? (·.commandState.env.contains n)).bind fun i =>
-        c.sn[i - 1]?.bind (locate c.sl ·.parserState.pos)
-      if let (some a, some b) := (a, locate c.sl (c.ic.fileMap.ofPosition m.pos)) then return some (a.m, b.m)
+        c.sn[i - 1]?.bind (locate c.lay ·.parserState.pos)
+      if let (some a, some b) := (a, locate c.lay (c.ic.fileMap.ofPosition m.pos)) then return some (a.m, b.m)
   return none
 
 -- `c` with a baseline that elaborates. A file with a private name goes before the one that clashes with
@@ -1508,7 +1512,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   -- info trees and linters cost time; they go only when nothing can turn a warning into a
   -- verdict, i.e. the source neither guards messages nor makes warnings errors
   let fast := si.all fun x => !hasSub "#guard_msgs" x.b && !hasSub "warningAsError" x.b
-  -- a module that `import all`s a spliced one reaches its private names: only one shared module has them
+  -- a module that `import all`s a spliced one reaches its private names: only one shared main module has them
   let one := si.any (·.im.any fun i => i.importAll && inSet.contains i.module.toString)
   -- files that do not import each other must not see each other's names: a source per killer
   -- that no other killer imports
@@ -1523,13 +1527,13 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let bs := so.map (·.b)
     let src := header ++ "\n".intercalate bs
     let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
-      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast }, s + b.utf8ByteSize + 1))
+      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one }, s + b.utf8ByteSize + 1))
       ((#[] : Array Lay), header.utf8ByteSize)
-    { src, ic := Parser.mkInputContext src name, lay, sl := if one then #[] else lay }
+    { src, ic := Parser.mkInputContext src name, lay }
   let c0 := mk ps.head!
   let (_, env, mpst) ← imp c0.ic
   let t0 ← IO.monoMsNow
-  let (sn, tm) ← boot c0.ic env mpst fast c0.sl
+  let (sn, tm) ← boot c0.ic env mpst fast c0.lay
   let c0 ← fit mk g env { c0 with sn, tm, b := c0.at env 1 }
   let sn := c0.sn
   let fin ← baseline c0
@@ -1540,7 +1544,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let baseMs := (← IO.monoMsNow) - t0
   -- the environment where the target ends: what is a namespace in it must not depend on a killer
   let et := ((k.bind (sn[·]?)).getD fin).commandState.env
-  let rcs ← resolvers c0.src et sn fin.commands c0.sl
+  let rcs ← resolvers c0.src et sn fin.commands c0.lay
   let all := siteList o c0.src fin.commands fEnd rcs
   if all.isEmpty then noSites
   let (sites, tag) := pick o all
@@ -1551,7 +1555,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     if !aligned c.sn fin.commands then
       throw <| IO.userError "baseline commands do not line up with their states"
     let d := deps c.sn fin.commandState.env fin.commands
-    let lz ← lazies c.sl c.ic c.sn fin d
+    let lz ← lazies c.lay c.ic c.sn fin d
     let mut ts : Std.HashMap Nat (Array Bool) := {}
     for s in sites do
       if !ts.contains (ix s.p) then ts := ts.insert (ix s.p) (tests d (ix s.p))
@@ -1580,7 +1584,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     let mu (c : C) :=
       let msrc := String.Pos.Raw.extract c.src ⟨0⟩ p ++ r ++ String.Pos.Raw.extract c.src q c.src.rawEndPos
       let b : String.Pos.Raw := ⟨c.b.byteIdx + r.utf8ByteSize - (q.byteIdx - p.byteIdx)⟩
-      (c, Parser.mkInputContext msrc name, moved c.sl p q r, b)
+      (c, Parser.mkInputContext msrc name, moved c.lay p q r, b)
     let mh := mu h
     let ms := #[mh] ++ (cs.extract 1 cs.size).map mu
     let (_, ic0, l0, _) := mh
