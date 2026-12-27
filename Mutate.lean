@@ -538,7 +538,8 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
 
 -- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`), the
 -- options its first command starts with (`o`), whether it shares the main module of the splice (`u`),
--- whether it is a `module` (`k`)
+-- whether it is a `module` (`k`), its bit (`j`), the bits of the modules its imports load (`i`) and the
+-- tokens those outside the splice give it (`t`)
 structure Lay where
   m : String
   s : String.Pos.Raw
@@ -547,6 +548,9 @@ structure Lay where
   o : Options := {}
   u : Bool := false
   k : Bool := false
+  j : Nat := 0
+  i : Nat := 0
+  t : Parser.TokenTable := {}
 
 def locate (lay : Array Lay) (o : String.Pos.Raw) : Option Loc :=
   (lay.findRev? (·.s ≤ o)).map fun l => ⟨l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩⟩
@@ -601,6 +605,8 @@ def onHdr (env : Environment) (f : EnvironmentHeader → EnvironmentHeader) : En
 -- they are: the modules reach each other's private names.
 -- Only a `module` hides what it does not make `public` and reaches the private names of its `import all`s.
 -- `setMainModule` comes last: it also hands the environment to the realization of imported constants.
+-- The token table is `t` and the global tokens of the spliced modules in `i`. A syntax kind that is just
+-- the number `j` marks where the entries of a module start.
 -- `cmdPos` is where the command before started: from `s` on, that one has already entered the module.
 def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
@@ -612,6 +618,11 @@ def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
     (fun e x => x.pushScope (cs.scopes.foldl (fun e _ => x.popScope e) e)) env
+  let (_, tokens) := (parserExtension.ext.getState env).newEntries.foldr (init := (false, l.t)) fun
+    | .global (.kind (.num .anonymous j)), (_, t) => (l.i.testBit j, t)
+    | .global (.token a), (true, t) => (true, t.insert a a)
+    | _, r => r
+  let env := parserExtension.addEntry (parserExtension.modifyState env ({ · with tokens })) (.kind (.num .anonymous l.j))
   return { st with commandState := { cs with
     env, scopes := [{ header := "", opts := l.o }], maxRecDepth := maxRecDepth.get l.o } }
 
@@ -632,6 +643,40 @@ structure Src where
   k : Bool
   im : Array Import
   i : List String
+
+-- the bits of `m` and of what its imports load; `f` gives the bit and the imports of a module. `q` is 0
+-- outside the module system: everything below `m`. In it an import of an import counts only when it is
+-- `public` (1), or when `import all` leads to it (2, also the file itself)
+partial def loads (f : Name → Nat × Array Import) (q : Nat) (m : Name) : StateM (Std.HashMap Name Nat) Nat := do
+  if let some r := (← get)[Name.num m q]? then return r
+  let (j, s) := f m
+  let mut r := 1 <<< j
+  for i in s do
+    if q != 1 || i.isExported then
+      r := r ||| (← loads f (if q == 2 && !i.importAll then 1 else q) i.module)
+  modify (·.insert (.num m q) r)
+  return r
+
+-- `j`, `i` and `t` of the layout, per file of `g`
+def tables (env : Environment) (g : List Src) : IO (Std.HashMap String (Nat × Nat × TokenTable)) := do
+  let z := (← parserExtension.descr.mkInitial).tokens
+  let n := env.header.moduleNames.size
+  let (h, _) := g.foldl (fun (h, j) x => (h.insert x.m.toName (j, x.im), j + 1)) (({} : Std.HashMap Name _), n)
+  let f m := h[m]?.getD ((env.getModuleIdx? m).elim (0, #[]) fun i => (i.toNat, env.header.moduleData[i]!.imports))
+  let (bs, _) := (g.mapM fun x => loads f (if x.k then 2 else 0) x.m.toName).run {}
+  let mut c : Std.HashMap Token Nat := {}
+  for i in [0:n] do
+    for e in parserExtension.ext.getModuleEntries env i do
+      if let .global (.token a) := e then
+        let b := c.getD a 0
+        if !b.testBit i then c := c.insert a (b ||| 1 <<< i)
+  let mut r := {}
+  for (x, b) in g.zip bs do
+    let mut t := z
+    for (a, k) in c do
+      if k &&& b != 0 then t := t.insert a a
+    r := r.insert x.m (n + r.size, b, t)
+  return r
 
 def Src.b (x : Src) : String := String.Pos.Raw.extract x.f.source x.h x.f.source.rawEndPos
 
@@ -1559,17 +1604,19 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let ps := if one then [part inSet] else (top.map fun k => part (inSet.filter (below g k).contains)).eraseDups
   let ps := if ps.isEmpty then [[t]] else ps.mergeSort (·.length ≤ ·.length)
   let name := files.head!
-  let mk (ms : List String) : C :=
+  let mk (w : Std.HashMap String (Nat × Nat × TokenTable)) (ms : List String) : C :=
     let so := ms.filterMap fun m => g.find? (·.m == m)
     let bs := so.map (·.b)
     let src := header ++ "\n".intercalate bs
     let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
-      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one, k := x.k }, s + b.utf8ByteSize + 1))
+      let (j, i, t) := w.getD x.m (0, 0, {})
+      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one, k := x.k, j, i, t }, s + b.utf8ByteSize + 1))
       ((#[] : Array Lay), header.utf8ByteSize)
     { src, ic := Parser.mkInputContext src name, lay }
-  let c0 := mk ps.head!
-  let (_, env, mpst) ← imp c0.ic (isMod && !si.all (·.k))
+  let (_, env, mpst) ← imp (mk {} ps.head!).ic (isMod && !si.all (·.k))
   let t0 ← IO.monoMsNow
+  let mk := mk (← tables env si)
+  let c0 := mk ps.head!
   let (sn, tm) ← boot c0.ic env mpst fast c0.lay
   let c0 ← fit mk g env { c0 with sn, tm, b := c0.at env 1 }
   let sn := c0.sn
