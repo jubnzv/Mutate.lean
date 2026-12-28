@@ -1330,8 +1330,9 @@ def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
     ++ (if o.shardN > 0 then s!" (shard {o.shardI}/{o.shardN} of {sampled})" else "")
   return (sites, tag)
 
-def noSites : IO Unit :=
-  throw <| IO.userError "no mutation sites -- did --include-def/--exclude-def/--ops/--no-ops filter everything out?"
+def noSites (o : Opts) : IO Unit := do
+  if !(o.incl ++ o.excl ++ o.ops ++ o.noOps).isEmpty then
+    throw <| IO.userError "no mutation sites -- did --include-def/--exclude-def/--ops/--no-ops filter everything out?"
 
 def jobs : Nat := 4
 
@@ -1615,10 +1616,11 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let cmds := fin.commands
   let rcs ← resolvers orig fin.commandState.env sn cmds
   let all ← unproofs #[] ic orig sn (siteList o orig cmds orig.rawEndPos rcs)
-  if all.isEmpty then noSites
+  if all.isEmpty then noSites o
   let (sites, tag) := pick o all
   if o.verbose then
     say o s!"{sites.size} AST sites in def bodies{tag}\n\n"
+  if sites.isEmpty then return ← tot o tag {}
   let lay : Array Lay := #[{ m := t, s := ⟨0⟩, h := ⟨0⟩, f := ic.fileMap }]
   try
     let t0 ← IO.monoMsNow
@@ -1725,7 +1727,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let et := (((h.ix 1).bind (h.sn[·]?)).getD fin).commandState.env
   let rcs ← resolvers h.src et h.sn fin.commands h.lay
   let all ← unproofs h.lay h.ic h.src h.sn (siteList o h.src fin.commands fEnd rcs)
-  if all.isEmpty then noSites
+  if all.isEmpty then noSites o
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
   let rs ← gs.mapM fun cs => do
