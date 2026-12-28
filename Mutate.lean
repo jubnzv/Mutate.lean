@@ -580,15 +580,21 @@ elab "unindexed%" : term =>
     let z := upd (· == `normalizedTrie) fun x => do Meta.mkDefault (← Meta.inferType x)
     Meta.mkLambdaFVars #[e] (← upd (· == `asyncConstsMap) (upd (fun _ => true) z) e)
 
--- `fun f e => { e with x := f e.x }` for the structure `s`, which may have a private constructor or be
--- private to `Lean.Environment`
-elab "fld%" s:ident x:ident : term => do
+-- `k e e.x` for a variable `e` of the structure `s`, which may have a private constructor or be private
+-- to `Lean.Environment`
+def onFld (s x : Name) (k : Expr → Expr → MetaM Expr) : MetaM Expr := do
   let v ← getEnv
-  let s := if v.contains s.getId then s.getId else mkPrivateNameCore `Lean.Environment s.getId
-  Meta.withLocalDeclD `e (mkConst s) fun e => do
-    let t ← Meta.inferType (.proj s ((getStructureFields v s).idxOf x.getId) e)
-    Meta.withLocalDeclD `f (← mkArrow t t) fun f => do
-      Meta.mkLambdaFVars #[f, e] (← upd (· == x.getId) (fun y => pure (mkApp f y)) e)
+  let s := if v.contains s then s else mkPrivateNameCore `Lean.Environment s
+  Meta.withLocalDeclD `e (mkConst s) fun e => k e (.proj s ((getStructureFields v s).idxOf x) e)
+
+-- `fun e => e.x`
+elab "get%" s:ident x:ident : term => onFld s.getId x.getId fun e y => Meta.mkLambdaFVars #[e] y
+
+-- `fun f e => { e with x := f e.x }`
+elab "fld%" s:ident x:ident : term => onFld s.getId x.getId fun e y => do
+  let t ← Meta.inferType y
+  Meta.withLocalDeclD `f (← mkArrow t t) fun f => do
+    Meta.mkLambdaFVars #[f, e] (← upd (· == x.getId) (fun y => pure (mkApp f y)) e)
 
 elab "modChecked%" : term =>
   return mkConst (mkPrivateNameCore `Lean.Environment `Lean.Environment.modifyCheckedAsync)
@@ -599,6 +605,20 @@ elab "sized%" : term =>
 def onHdr (env : Environment) (f : EnvironmentHeader → EnvironmentHeader) : Environment :=
   modChecked% env ((fld% Lean.Kernel.Environment header) f)
 
+-- `env` with fresh realizations, kept in `r`, for the constants of the files before; each is realized in
+-- the environment it was declared in, changed by `f`. That environment holds the contexts of the constants
+-- before it, for nested realizations: its number of them gives the order in which all are rebuilt.
+unsafe def relocal (r : IO.Ref (NameMap NonScalar)) (f : Environment → Environment) (env : Environment) :
+    Environment :=
+  (fld% Lean.Environment localRealizationCtxMap) (fun m =>
+    let xs := m.foldl (fun a c x =>
+      let e : Environment := unsafeCast ((get% Lean.RealizationContext env) x)
+      a.push (((get% Lean.Environment localRealizationCtxMap) e).size, c, x, e)) #[]
+    (xs.qsort (·.1 < ·.1)).foldl (init := {}) fun m (_, c, x, e) =>
+      let e := (fld% Lean.Environment localRealizationCtxMap) (fun _ => m) (f e)
+      m.insert c ((fld% Lean.RealizationContext env) (fun _ => unsafeCast e)
+        ((fld% Lean.RealizationContext realizeMapRef) (fun _ => r) x))) env
+
 -- A state about to elaborate the first command of a spliced module restarts as that module: its
 -- own private names, no namespace, open declaration, variable or section, the options it began
 -- with, nothing `local` or `scoped` of the modules before it. Every module runs one frame above
@@ -608,9 +628,11 @@ def onHdr (env : Environment) (f : EnvironmentHeader → EnvironmentHeader) : En
 -- matcher from an equal one of another module.
 -- The main module is the name `lake` builds the file under: Lean takes `_private.<module>.0` off a
 -- private name only when every component of the module is a string. The index of declared names starts
--- empty, so that modules can have private names that differ in the module alone. What Lean realizes of an
--- imported constant can bring private names of the main module along, so every module has realizations of
--- its own (`r`). Under `u` all three stay as they are: the modules reach each other's private names.
+-- empty, so that modules can have private names that differ in the module alone. What Lean realizes of a
+-- constant can bring private names of the main module along, so every module has realizations of its own:
+-- those of imported constants are in `r` and serve all mutants, those of constants of the files before
+-- start empty at every `enter`, as a mutant can have changed them (`relocal`).
+-- Under `u` all of this stays as it is: the modules reach each other's private names.
 -- Only a `module` hides what it does not make `public` and reaches the private names of its `import all`s.
 -- `setMainModule` comes last: it also hands the environment to the realization of imported constants.
 -- The token table is `t` and the global tokens of the spliced modules in `i`. A syntax kind that is just
@@ -620,9 +642,11 @@ def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   let some l := lay.findRev? (·.s ≤ st.parserState.pos) | return st
   if !st.commands.isEmpty && l.s ≤ st.cmdPos then return st
   let cs := st.commandState
-  let env := onHdr cs.env ((fld% Lean.EnvironmentHeader isModule) fun _ => l.k)
-  let env := if l.u then env else unindexed% ((fld% Lean.Environment importRealizationCtx?)
-    (·.map ((fld% Lean.RealizationContext realizeMapRef) l.r.getD)) env)
+  let k (e : Environment) := onHdr e ((fld% Lean.EnvironmentHeader isModule) fun _ => l.k)
+  let r ← IO.mkRef {}
+  let env := if l.u then k cs.env else unindexed% ((fld% Lean.Environment importRealizationCtx?)
+    (·.map ((fld% Lean.RealizationContext realizeMapRef) l.r.getD))
+    (unsafe relocal r (fun e => unindexed% ((k e).setMainModule l.m.toName)) (k cs.env)))
   let env := matcherExt%.modifyState env fun _ => {}
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
