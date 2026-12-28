@@ -1246,6 +1246,77 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
                   sites := sites.push { toEdit := e, d := nm }
   return sites
 
+partial def own : Syntax → Bool
+  | .node _ _ a => a.all own
+  | .atom i _ | .ident i .. => (i matches .original ..)
+  | .missing => false
+
+-- whether data in `t` was still open when a term was checked against it, types and instances aside
+def holed (t : Expr) : MetaM Bool :=
+  (t.collectMVars {}).result.anyM fun m => do
+    let d ← m.getDecl
+    return d.kind.isNatural && !(← instantiateMVars d.type).isSort
+
+structure Span where
+  p : String.Pos.Raw
+  q : String.Pos.Raw
+  k : Nat
+
+def Span.has (x : Span) (p q : String.Pos.Raw) : Bool := x.p ≤ p && q ≤ x.q
+
+-- the outermost proofs written in a command and the data around them. `k`: 0 data, 1 a proof of a fixed
+-- statement, 2 a proof that may itself fix data its statement leaves open, like the `p` of `Nat.find`.
+-- Syntax a macro made has the range of the macro call, which can hold data, so only the source's own counts
+partial def spans (c : Option ContextInfo) (a : Array Span) : InfoTree → IO (Array Span)
+  | .context i t => spans (i.mergeIntoOuter? c) a t
+  | .hole _ => return a
+  | .node i ts => do
+    let k : Option Nat ← try match c, i with
+        | some c, .ofTermInfo i => c.runMetaM i.lctx do
+          if !(← Meta.isProof i.expr) then return some 0
+          return some (if ← i.expectedType?.elim (pure true) holed then 2 else 1)
+        | some c, .ofTacticInfo i => ContextInfo.runMetaM { c with mctx := i.mctxBefore } {} do
+          if i.goalsBefore.isEmpty then return none
+          return some (if ← i.goalsBefore.allM fun g => g.withContext do
+            let t ← instantiateMVars (← g.getType)
+            return !t.hasExprMVar && (← Meta.isProp t) then 1 else 0)
+        | _, _ => pure none
+      catch _ => pure (some 0)
+    let mut a := a
+    if let (some k, some p, some q) := (k, i.stx.getPos?, i.stx.getTailPos?) then
+      if own i.stx then
+        a := a.push { p, q, k }
+        if k != 0 then return a
+    ts.foldlM (spans (i.updateContext? c)) a
+
+-- `es`, sites of command `i`, without those inside a proof. A proof of kind 2 fixes no data when the
+-- command also elaborates with `sorry` in its place
+def unproof (lay : Array Lay) (ic : Parser.InputContext) (src : String) (sn : Array Frontend.State) (i : Nat)
+    (es : Array Site) : IO (Array Site) := do
+  let some st := sn[i]? | return es
+  try
+    let (_, s) ← step lay ic { st with commandState.infoState := { enabled := true } } false
+    if s.commandState.messages.hasErrors then return es
+    let ss ← s.commandState.infoState.substituteLazy.get.trees.foldlM (spans none) #[]
+    let hit (k : Nat) (e : Site) (x : Span) : Bool := x.k == k && x.has e.p e.q &&
+      !ss.any fun y => y.k == 0 && x.has y.p y.q && y.has e.p e.q
+    let es := es.filter fun e => !ss.any (hit 1 e)
+    let (hs, r) := es.partition fun e => ss.any (hit 2 e)
+    if hs.isEmpty then return es
+    let xs := (ss.filter fun x => hs.any (hit 2 · x)).qsort fun x y => x.p < y.p || x.p == y.p && x.q > y.q
+    let (t, z) := xs.foldl (init := ("", (⟨0⟩ : String.Pos.Raw))) fun (t, z) x =>
+      if x.p < z then (t, z) else (t ++ String.Pos.Raw.extract src z x.p ++ "(sorry)", x.q)
+    let ic := Parser.mkInputContext (t ++ String.Pos.Raw.extract src z src.rawEndPos) ic.fileName
+    let (_, s) ← step lay ic st false
+    return if s.commandState.messages.hasErrors then es else r
+  catch _ => return es
+
+def unproofs (lay : Array Lay) (ic : Parser.InputContext) (src : String) (sn : Array Frontend.State)
+    (es : Array Site) : IO (Array Site) := do
+  let ks := es.map fun e => (ixOf sn e.p, e)
+  (ks.toList.map (·.1)).eraseDups.toArray.flatMapM fun i =>
+    unproof lay ic src sn i (ks.filterMap fun (j, e) => if i == j then some e else none)
+
 def pick (o : Opts) (all : Array Site) : Array Site × String := Id.run do
   let mut sites := sampleSites o.sample o.seed all
   let sampled := sites.size
@@ -1543,7 +1614,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   let cmds := fin.commands
   let rcs ← resolvers orig fin.commandState.env sn cmds
-  let all := siteList o orig cmds orig.rawEndPos rcs
+  let all ← unproofs #[] ic orig sn (siteList o orig cmds orig.rawEndPos rcs)
   if all.isEmpty then noSites
   let (sites, tag) := pick o all
   if o.verbose then
@@ -1653,7 +1724,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   -- the environment where the target ends: what is a namespace in it must not depend on a killer
   let et := (((h.ix 1).bind (h.sn[·]?)).getD fin).commandState.env
   let rcs ← resolvers h.src et h.sn fin.commands h.lay
-  let all := siteList o h.src fin.commands fEnd rcs
+  let all ← unproofs h.lay h.ic h.src h.sn (siteList o h.src fin.commands fEnd rcs)
   if all.isEmpty then noSites
   let (sites, tag) := pick o all
   if o.verbose then say o s!"{if jr.any (·.2.z != 0) then "\n" else ""}{sites.size} AST sites in def bodies{tag}\n\n"
