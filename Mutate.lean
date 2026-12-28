@@ -538,8 +538,8 @@ def unshift (p q : String.Pos.Raw) (r : String) (e : String.Pos.Raw) : String.Po
 
 -- a spliced module: where its body starts in the splice (`s`) and in its own file (`h`), the
 -- options its first command starts with (`o`), whether it shares the main module of the splice (`u`),
--- whether it is a `module` (`k`), its bit (`j`), the bits of the modules its imports load (`i`) and the
--- tokens those outside the splice give it (`t`)
+-- whether it is a `module` (`k`), its bit (`j`), the bits of the modules its imports load (`i`), the
+-- tokens those outside the splice give it (`t`) and what it realizes of imported constants (`r`)
 structure Lay where
   m : String
   s : String.Pos.Raw
@@ -551,6 +551,7 @@ structure Lay where
   j : Nat := 0
   i : Nat := 0
   t : Parser.TokenTable := {}
+  r : Option (IO.Ref (NameMap NonScalar)) := none
 
 def locate (lay : Array Lay) (o : String.Pos.Raw) : Option Loc :=
   (lay.findRev? (·.s ≤ o)).map fun l => ⟨l.m, l.f.toPosition ⟨l.h.byteIdx + o.byteIdx - l.s.byteIdx⟩⟩
@@ -579,10 +580,13 @@ elab "unindexed%" : term =>
     let z := upd (· == `normalizedTrie) fun x => do Meta.mkDefault (← Meta.inferType x)
     Meta.mkLambdaFVars #[e] (← upd (· == `asyncConstsMap) (upd (fun _ => true) z) e)
 
--- `fun f e => { e with x := f e.x }` for the structure `s`, which may have a private constructor
-elab "fld%" s:ident x:ident : term =>
-  Meta.withLocalDeclD `e (mkConst s.getId) fun e => do
-    let t ← Meta.inferType (.proj s.getId ((getStructureFields (← getEnv) s.getId).idxOf x.getId) e)
+-- `fun f e => { e with x := f e.x }` for the structure `s`, which may have a private constructor or be
+-- private to `Lean.Environment`
+elab "fld%" s:ident x:ident : term => do
+  let v ← getEnv
+  let s := if v.contains s.getId then s.getId else mkPrivateNameCore `Lean.Environment s.getId
+  Meta.withLocalDeclD `e (mkConst s) fun e => do
+    let t ← Meta.inferType (.proj s ((getStructureFields v s).idxOf x.getId) e)
     Meta.withLocalDeclD `f (← mkArrow t t) fun f => do
       Meta.mkLambdaFVars #[f, e] (← upd (· == x.getId) (fun y => pure (mkApp f y)) e)
 
@@ -604,8 +608,9 @@ def onHdr (env : Environment) (f : EnvironmentHeader → EnvironmentHeader) : En
 -- matcher from an equal one of another module.
 -- The main module is the name `lake` builds the file under: Lean takes `_private.<module>.0` off a
 -- private name only when every component of the module is a string. The index of declared names starts
--- empty, so that modules can have private names that differ in the module alone. Under `u` both stay as
--- they are: the modules reach each other's private names.
+-- empty, so that modules can have private names that differ in the module alone. What Lean realizes of an
+-- imported constant can bring private names of the main module along, so every module has realizations of
+-- its own (`r`). Under `u` all three stay as they are: the modules reach each other's private names.
 -- Only a `module` hides what it does not make `public` and reaches the private names of its `import all`s.
 -- `setMainModule` comes last: it also hands the environment to the realization of imported constants.
 -- The token table is `t` and the global tokens of the spliced modules in `i`. A syntax kind that is just
@@ -616,7 +621,8 @@ def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
   if !st.commands.isEmpty && l.s ≤ st.cmdPos then return st
   let cs := st.commandState
   let env := onHdr cs.env ((fld% Lean.EnvironmentHeader isModule) fun _ => l.k)
-  let env := if l.u then env.setMainModule env.mainModule else unindexed% (env.setMainModule l.m.toName)
+  let env := if l.u then env else unindexed% ((fld% Lean.Environment importRealizationCtx?)
+    (·.map ((fld% Lean.RealizationContext realizeMapRef) l.r.getD)) env)
   let env := matcherExt%.modifyState env fun _ => {}
   let env := Meta.auxLemmasExt.modifyState env fun _ => {}
   let env := (← scopedEnvExtensionsRef.get).foldl
@@ -626,6 +632,7 @@ def enter (lay : Array Lay) (st : Frontend.State) : IO Frontend.State := do
     | .global (.token a), (true, t) => (true, t.insert a a)
     | _, r => r
   let env := parserExtension.addEntry (parserExtension.modifyState env ({ · with tokens })) (.kind (.num .anonymous l.j))
+  let env := env.setMainModule (if l.u then env.mainModule else l.m.toName)
   return { st with commandState := { cs with
     env, scopes := [{ header := "", opts := l.o }], maxRecDepth := maxRecDepth.get l.o } }
 
@@ -660,8 +667,9 @@ partial def loads (f : Name → Nat × Array Import) (q : Nat) (m : Name) : Stat
   modify (·.insert (.num m q) r)
   return r
 
--- `j`, `i` and `t` of the layout, per file of `g`
-def tables (env : Environment) (g : List Src) : IO (Std.HashMap String (Nat × Nat × TokenTable)) := do
+-- `j`, `i`, `t` and `r` of the layout, per file of `g`
+def tables (env : Environment) (g : List Src) :
+    IO (Std.HashMap String (Nat × Nat × TokenTable × Option (IO.Ref (NameMap NonScalar)))) := do
   let z := (← parserExtension.descr.mkInitial).tokens
   let n := env.header.moduleNames.size
   let (h, _) := g.foldl (fun (h, j) x => (h.insert x.m.toName (j, x.im), j + 1)) (({} : Std.HashMap Name _), n)
@@ -678,7 +686,7 @@ def tables (env : Environment) (g : List Src) : IO (Std.HashMap String (Nat × N
     let mut t := z
     for (a, k) in c do
       if k &&& b != 0 then t := t.insert a a
-    r := r.insert x.m (n + r.size, b, t)
+    r := r.insert x.m (n + r.size, b, t, some (← IO.mkRef {}))
   return r
 
 def Src.b (x : Src) : String := String.Pos.Raw.extract x.f.source x.h x.f.source.rawEndPos
@@ -1613,13 +1621,13 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   let hdr (ms : List String) : String := (hdr ms).pushn '\n' (hl - (hdr ms).utf8ByteSize)
   let fEnd : String.Pos.Raw := ⟨hl + (si.find? (·.m == t)).elim 0 (·.b.utf8ByteSize)⟩
   let name := files.head!
-  let mk (w : Std.HashMap String (Nat × Nat × TokenTable)) (ms : List String) : C :=
+  let mk (w : Std.HashMap String (Nat × Nat × TokenTable × Option (IO.Ref (NameMap NonScalar)))) (ms : List String) : C :=
     let so := ms.filterMap fun m => g.find? (·.m == m)
     let bs := so.map (·.b)
     let src := hdr ms ++ "\n".intercalate bs
     let (lay, _) := (so.zip bs).foldl (fun (a, s) (x, b) =>
-      let (j, i, t) := w.getD x.m (0, 0, {})
-      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one, k := x.k, j, i, t }, s + b.utf8ByteSize + 1))
+      let (j, i, t, r) := w.getD x.m (0, 0, {}, none)
+      (a.push { m := x.m, s := ⟨s⟩, h := x.h, f := x.f, o := opts0 fast, u := one, k := x.k, j, i, t, r }, s + b.utf8ByteSize + 1))
       ((#[] : Array Lay), hl)
     { src, ic := Parser.mkInputContext src name, lay }
   let es ← (ps.map hdr).eraseDups.mapM fun h => do
