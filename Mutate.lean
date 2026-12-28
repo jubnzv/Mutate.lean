@@ -1246,6 +1246,25 @@ def siteList (o : Opts) (src : String) (cmds : Array Syntax) (fEnd : String.Pos.
                   sites := sites.push { toEdit := e, d := nm }
   return sites
 
+partial def decl (c : Syntax) : Syntax :=
+  if c.isOfKind ``Lean.Parser.Command.in then decl (c.getArg 2) else c.getArg 1
+
+-- a `structure` also takes its type after `extends`
+def isPred (d : Syntax) : Bool :=
+  [``Lean.Parser.Command.definition, ``Lean.Parser.Command.abbrev, ``Lean.Parser.Command.instance,
+    ``Lean.Parser.Command.structure, ``Lean.Parser.Command.inductive, ``Lean.Parser.Command.classInductive,
+    ``Lean.Parser.Command.coinductive].contains d.getKind && (isSpec d ||
+  (d.find? (·.isOfKind ``Lean.Parser.Command.extends)).any fun e =>
+    ((e.getArg 2).find? (·.isOfKind ``Lean.Parser.Term.typeSpec)).any (endsProp <| ·.getArg 1))
+
+-- every shard has the same ones, the first shard names them
+def skipped (o : Opts) (cmds : Array Syntax) (fEnd : String.Pos.Raw) : IO Unit := do
+  let ms := (cmds.filter (·.getPos?.any (· ≤ fEnd))).flatMap members
+  let a := ms.filterMap fun m => if isPred (decl m) then (cName m).filter (keepDef o) else none
+  if o.shardI == 0 && !a.isEmpty then
+    let p := if a.size == 1 then "predicate, it gets" else "predicates, they get"
+    IO.eprintln s!"skipped {a.size} {p} no mutants here: {", ".intercalate a.toList}"
+
 partial def own : Syntax → Bool
   | .node _ _ a => a.all own
   | .atom i _ | .ident i .. => (i matches .original ..)
@@ -1615,6 +1634,7 @@ unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
   let some fin := sn.back? | throw <| IO.userError "empty baseline"
   let cmds := fin.commands
   let rcs ← resolvers orig fin.commandState.env sn cmds
+  skipped o cmds orig.rawEndPos
   let all ← unproofs #[] ic orig sn (siteList o orig cmds orig.rawEndPos rcs)
   if all.isEmpty then noSites o
   let (sites, tag) := pick o all
@@ -1726,6 +1746,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   -- the environment where the target ends: what is a namespace in it must not depend on a killer
   let et := (((h.ix 1).bind (h.sn[·]?)).getD fin).commandState.env
   let rcs ← resolvers h.src et h.sn fin.commands h.lay
+  if jr.all (·.2.z == 0) then skipped o fin.commands fEnd
   let all ← unproofs h.lay h.ic h.src h.sn (siteList o h.src fin.commands fEnd rcs)
   if all.isEmpty then noSites o
   let (sites, tag) := pick o all
