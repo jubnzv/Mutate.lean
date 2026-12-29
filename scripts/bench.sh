@@ -4,8 +4,8 @@ r=$1; p=$2; shift 2
 h=$(cd "$(dirname "$0")/.." && pwd)
 d=$HOME/.cache/mutate-bench
 mkdir -p "$d"
-git -C "$h" show "$r:Mutate.lean" > "$d/a.lean"
-cp "$h/Mutate.lean" "$d/b.lean"
+git -C "$h" show "$r:src/Mutate.lean" > "$d/a.lean" 2>/dev/null || git -C "$h" show "$r:Mutate.lean" > "$d/a.lean"
+cp "$h/src/Mutate.lean" "$d/b.lean"
 cd "$p"
 for v in a b; do
   /usr/bin/time -f "$v  %es  %MKB" -o "$d/$v.t" \

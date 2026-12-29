@@ -1,5 +1,21 @@
-name = "Mutate"
-defaultTargets = ["Mutate"]
+name = "Sanity"
+srcDir = "src"
+defaultTargets = ["Mutate", "MutateSpec", "Unused", "Vacuity", "Boundary", "PinValidate"]
 
 [[lean_lib]]
 name = "Mutate"
+
+[[lean_lib]]
+name = "MutateSpec"
+
+[[lean_lib]]
+name = "Unused"
+
+[[lean_lib]]
+name = "Vacuity"
+
+[[lean_lib]]
+name = "Boundary"
+
+[[lean_lib]]
+name = "PinValidate"
