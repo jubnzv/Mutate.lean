@@ -1,4 +1,5 @@
 import Lean
+import Lean.Replay
 open Lean Meta Elab Parser.Command
 
 partial def nds (s : Syntax) : List Syntax :=
@@ -26,7 +27,9 @@ def ntv (n : Name) : MetaM Bool := do
 def errs (m : MessageLog) : IO (List (Nat × String)) :=
   (m.toList.filter (·.severity == .error)).mapM fun m => return (m.pos.line, "error: " ++ (← m.data.toString))
 
-def audit (s : Frontend.State) (m : FileMap) : MetaM (List (Nat × String) × String) := do
+-- HACK: Lean 4.33 has only `Environment.replay`, which later versions deprecate for one on `Kernel.Environment`
+set_option linter.deprecated false in
+def audit (s : Frontend.State) (m : FileMap) (e : Environment) : MetaM (List (Nat × String) × String) := do
   let es ← errs s.commandState.messages
   let is := infs s
   let ns := (is.filterMap (fun i => match i with | .ofCommandInfo i => some i.stx | _ => none) ++ s.commands.toList).flatMap nds
@@ -45,6 +48,9 @@ def audit (s : Frontend.State) (m : FileMap) : MetaM (List (Nat × String) × St
   let xs := (ids ``«axiom»).map (·.1)
   let mut ok := [``propext, ``Classical.choice, ``Quot.sound]
   let mut no : List Name := []
+  let mut k := []
+  if es.isEmpty then
+    if let .error x ← (e.replay (.ofList (← getEnv).constants.map₂.toList)).toBaseIO then k := (toString x).splitOn "\n"
   for c in cs do
     let mut o := (privateToUserName c, rs.find? (privateToUserName c))
     let mut n := o.1
@@ -54,6 +60,9 @@ def audit (s : Frontend.State) (m : FileMap) : MetaM (List (Nat × String) × St
         if o.2.all fun p => !p.range.pos.lt q.range.pos && !q.range.endPos.lt p.range.endPos then o := (n, some q)
     let l := (o.2.map (·.selectionRange.pos.line)).getD 1
     let bad := o.2.any fun q => es.any fun (l, _) => q.range.pos.line ≤ l && l ≤ q.range.endPos.line
+    if k.head? == some s!"while replaying declaration '{c}':" then
+      r := (l, s!"{privateToUserName c}: the kernel rejects it: {k[1]?.getD ""}") :: r
+      k := []
     -- Lean 4.36 itself gives a `T.ctorIdx` the implementation `T.ctorIdx._impl`
     if let some g := Compiler.getImplementedBy? (← getEnv) c then
       if g != .str c "_impl" || (rs.find? (privateToUserName g)).isSome then r := (l, s!"{privateToUserName c}: implemented_by") :: r
@@ -63,6 +72,7 @@ def audit (s : Frontend.State) (m : FileMap) : MetaM (List (Nat × String) × St
         if !(rs.find? (privateToUserName a)).any (xs.contains ·.selectionRange.pos) && (← ntv a) then ok := a :: ok else no := a :: no
       if ok.contains a || a == ``sorryAx && bad then continue
       r := (l, if a == c then s!"axiom {o.1}" else if a == ``sorryAx then s!"{o.1}: sorry" else s!"{o.1}: axiom {privateToUserName a}") :: r
+  if !k.isEmpty then r := (1, s!"the kernel rejects it: {" ".intercalate k}") :: r
   return (r, s!"ok: {ts.length} theorems, {(ts.filter ("pin_cex_".isPrefixOf ·.2)).length} pin_cex_")
 
 unsafe def file (p : String) : IO (List (Nat × String) × String) := do
@@ -73,7 +83,7 @@ unsafe def file (p : String) : IO (List (Nat × String) × String) := do
   let (e, m) ← processHeader h {} m c
   if m.hasErrors then return (← errs m, "")
   let s ← IO.processCommands c s (Command.mkState e m o)
-  return (← (audit s c.fileMap).toIO { fileName := p, fileMap := c.fileMap, options := o, maxHeartbeats := 0 } { env := s.commandState.env }).1
+  return (← (audit s c.fileMap e).toIO { fileName := p, fileMap := c.fileMap, options := o, maxHeartbeats := 0 } { env := s.commandState.env }).1
 
 unsafe def main (as : List String) : IO UInt32 := do
   let [p] := as | throw <| IO.userError "usage: lake env lean --run PinValidate.lean Pin.lean"

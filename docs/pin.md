@@ -38,6 +38,7 @@ It elaborates the file and prints `ok: N theorems, M pin_cex_` with exit code 0,
 - a theorem whose name does not start with `pin_`, or an `example`,
 - a `sorry` or an axiom under any theorem or definition of the file, or an `axiom` of its own. `propext`, `Classical.choice`, `Quot.sound` and what `native_decide` leaves are allowed,
 - `implemented_by` or `extern` on a definition of the file, or `debug.skipKernelTC` set anywhere in it: with these `native_decide` and `decide +kernel` prove false statements,
+- a declaration that the kernel rejects when it is checked again after elaboration: a `run_cmd` can add one with the kernel check off and no `set_option` to see,
 - no theorem at all.
 
 It does not check that a theorem states the intent: that is still yours to read.
