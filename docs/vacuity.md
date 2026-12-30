@@ -69,7 +69,7 @@ With `--json` the `HIT`, `REJECT`, `TIMEOUT` and `MISS` lines become JSON object
   "ms": 71
 }
 ```
-- `file` is made from the module name (`Foo.Bar` is `Foo/Bar.lean`), so it lacks a `srcDir`. `line` is where the declaration starts, docstring and attributes included, `null` if Lean has no range for it.
+- `file` is the source path from the project root (`src/Foo/Bar.lean`). `line` is where the declaration starts, docstring and attributes included, `null` if Lean has no range for it.
 - `HIT`: `by`, `axioms` (all extra axioms) and `hyps`. `reasons` holds the `(full set rejected: …)` entries as `{"tactic", "reason"}`, else it is `null`.
 - `REJECT`: `reasons`. An entry about one hypothesis alone also has `i` and `text`.
 

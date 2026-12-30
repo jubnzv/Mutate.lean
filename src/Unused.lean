@@ -975,6 +975,9 @@ unsafe def main (as : List String) : IO Unit := do
   for (d, k) in e.header.moduleData.zip b do if k then cs := cs ++ d.constNames.zip d.constants
   cs := cs ++ m.toList.toArray
   let src (n : Name) := match e.getModuleIdxFor? n with
-    | some i => some ((toString e.header.moduleNames[i.toNat]!).replace "." "/" ++ ".lean")
+    | some i =>
+      let m := e.header.moduleNames[i.toNat]!
+      some <| (ms.find? (·.1 == m)).elim ((toString m).replace "." "/" ++ ".lean") fun (_, f, _) =>
+        (System.mkFilePath (f.components.drop d.components.length)).toString
     | none => (h.find? (·.2.contains n)).map (·.1)
   run d.toString default e (lint (if j then some src else none) l cs fun n => ns.isEmpty || (e.getModuleIdxFor? n).all fun i => ns.contains e.header.moduleNames[i.toNat]!)

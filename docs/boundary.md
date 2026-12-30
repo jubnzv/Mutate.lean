@@ -39,7 +39,7 @@ One line per item, sorted by name inside each kind, and a summary line at the en
 | `ROOT` | `module`, `only` (number) |
 | `UNBUILT` | `module` |
 
-- `file` is made from the module name (`Foo.Bar` is `Foo/Bar.lean`), so it lacks a `srcDir`.
+- `file` is the source path from the project root (`src/Foo/Bar.lean`).
 - `line` is where the declaration starts, docstring and attributes included, from 1. It is `null` when Lean has no range for it, and for `ROOT` and `UNBUILT`.
 - `def` is the name as in the text output, `null` for `ROOT` and `UNBUILT`.
 

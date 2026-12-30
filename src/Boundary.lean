@@ -7,8 +7,8 @@ def opt : Options := ({} : Options).setBool `linter.all false
 
 def nm (n : Name) : String := (privateToUserName n).toString
 
-def js (m : Option Name) (l : Option Nat) (d : Option String) (k : String) (a : List (String × Json)) : String :=
-  let f := m.map fun m => (m.toString false).replace "." "/" ++ ".lean"
+def js (s : NameMap String) (m : Option Name) (l : Option Nat) (d : Option String) (k : String) (a : List (String × Json)) : String :=
+  let f := m.map fun m => (s.find? m).getD ((m.toString false).replace "." "/" ++ ".lean")
   (Json.mkObj ([("file", toJson f), ("line", toJson l), ("def", toJson d), ("kind", toJson k)] ++ a)).compress
 
 def mods : IO (Array (Name × System.FilePath × Option System.FilePath)) := do
@@ -145,7 +145,7 @@ def roots (ms : Array (Name × System.FilePath × Option System.FilePath)) : IO 
   let c := (Array.range ms.size).map fun i => ts.countP (·.contains i)
   return (rs.zip ts).map fun (r, t) => (ms[r]!.1, (Array.range ms.size).countP fun i => t.contains i && c[i]! == 1)
 
-def walk (e : Environment) (is : NameSet) (v : Name → Bool) : MetaM (Array (String × String)) := do
+def walk (s : NameMap String) (e : Environment) (is : NameSet) (v : Name → Bool) : MetaM (Array (String × String)) := do
   let mut cs : Array (Name × ConstantInfo × Bool) := #[]
   let mut x : Std.HashMap Name Nat := {}
   for (d, m) in e.header.moduleData.zip e.header.moduleNames do
@@ -192,7 +192,7 @@ def walk (e : Environment) (is : NameSet) (v : Name → Bool) : MetaM (Array (St
   let rc (i : Nat) (k : String) (a : List (String × Json)) : MetaM String := do
     let n := cs[i]!.1
     let m := (e.getModuleIdxFor? n).map (e.header.moduleNames[·.toNat]!)
-    return js m ((← findDeclarationRanges? n).map (·.range.pos.line)) (some (nm n)) k a
+    return js s m ((← findDeclarationRanges? n).map (·.range.pos.line)) (some (nm n)) k a
   let mut r := #[]
   let mut nt := 0
   let mut ta := cs.map fun _ => (#[] : Array String)
@@ -236,6 +236,8 @@ def walk (e : Environment) (is : NameSet) (v : Name → Bool) : MetaM (Array (St
 unsafe def main (as : List String) : IO Unit := do
   initSearchPath (← findSysroot)
   let ms ← mods
+  let d ← IO.FS.realPath (← IO.currentDir)
+  let src : NameMap String := ms.foldl (fun a (n, f, _) => a.insert n (System.mkFilePath (f.components.drop d.components.length)).toString) {}
   let o := as.contains "--json"
   let ps := (as.filter (· != "--json")).map String.toName
   let v (n : Name) := ps.isEmpty || ps.any (·.isPrefixOf n)
@@ -252,10 +254,10 @@ unsafe def main (as : List String) : IO Unit := do
   let rs := (← roots ms).filter (v ·.1)
   enableInitializersExecution
   let e ← importModules (is.map ({ module := · })) opt (trustLevel := 1024) (leakEnv := true) (loadExts := true)
-  let (r, _) ← ((walk e (is.foldl (·.insert ·) {}) v).run' {} {}).toIO { fileName := "", fileMap := default, options := opt, maxHeartbeats := 0, maxRecDepth := 1000 } { env := e }
+  let (r, _) ← ((walk src e (is.foldl (·.insert ·) {}) v).run' {} {}).toIO { fileName := "", fileMap := default, options := opt, maxHeartbeats := 0, maxRecDepth := 1000 } { env := e }
   let ub := ub.filter v
   let pr (s j : String) := IO.println (if o then j else s)
   for (s, j) in r.pop do pr s j
-  for (n, c) in rs do pr s!"ROOT {n} only={c}" (js n none none "ROOT" [("module", toJson n.toString), ("only", toJson c)])
-  for n in ub do pr s!"UNBUILT {n}" (js n none none "UNBUILT" [("module", toJson n.toString)])
+  for (n, c) in rs do pr s!"ROOT {n} only={c}" (js src n none none "ROOT" [("module", toJson n.toString), ("only", toJson c)])
+  for n in ub do pr s!"UNBUILT {n}" (js src n none none "UNBUILT" [("module", toJson n.toString)])
   (if o then IO.eprintln else IO.println) s!"{r.back!.1}, roots {rs.size}, unbuilt {ub.size}"

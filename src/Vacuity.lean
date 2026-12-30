@@ -292,11 +292,21 @@ def rsj (w : Array (String × String)) (h : List (String × Json) := []) : Array
 
 def hj (i : Nat) (h : String) (o : Bool) : Json := .mkObj [("i", i), ("text", h), ("alone", o)]
 
+def src (m : Name) : IO String := do
+  let d ← IO.FS.realPath (← IO.currentDir)
+  for r in ((← IO.getEnv "LEAN_SRC_PATH").getD "").splitOn ":" do
+    if r == "" || !(← System.FilePath.pathExists r) then continue
+    let f := modToFilePath (← IO.FS.realPath r) m "lean"
+    if ← f.pathExists then
+      let c := f.components
+      return (System.mkFilePath (if d.components.isPrefixOf c then c.drop d.components.length else c)).toString
+  return m.toString.replace "." "/" ++ ".lean"
+
 def emit (j : Bool) (g k : String) (n m : Name) (ms : Nat) (l : String) (b a h w : Json := .null) : MetaM Unit := do
   unless j do return ← out l
   let p := (← findDeclarationRanges? n).map (·.range.pos.line)
   -- HACK: a command's own `IO.getStdout` is a buffer that ends up in a message
-  out (Json.mkObj [("file", toJson (m.toString.replace "." "/" ++ ".lean")), ("line", toJson p), ("def", toJson n.toString),
+  out (Json.mkObj [("file", toJson (← src m)), ("line", toJson p), ("def", toJson n.toString),
     ("kind", toJson g), ("tier", toJson k), ("by", b), ("axioms", a), ("hyps", h), ("reasons", w), ("ms", toJson ms)]).compress so
 
 partial def spl {α} (hs : List (Expr × Nat)) (vs acc : Array Expr) (k : Array Expr → Array Expr → MetaM α) : MetaM α := do

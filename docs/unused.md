@@ -57,7 +57,7 @@ The summary counts the findings by level, the functions and predicates by class,
 ```json
 {"def":"left","file":"P/A.lean","level":"LOW","line":13,"theorems":["left_ge"],"what":"argument b unused"}
 ```
-- `file` is made from the module name (`Foo.Bar` is `Foo/Bar.lean`), so it lacks a `srcDir`. For a file that is not a built module it is the path as given.
+- `file` is the source path from the project root (`src/Foo/Bar.lean`). For a file that is not a built module it is the path as given.
 - `line` is where the declaration starts, docstring and attributes included, from 1.
 - `level` is `HIGH`, `MED`, `LOW`, `ARG` or `UNK`, and `what` is the text after it.
 - `theorems` has all the theorem names. It is empty for `ARG` and `UNK`.
