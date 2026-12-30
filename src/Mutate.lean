@@ -666,12 +666,29 @@ def modOf (p : String) : String :=
 def modPath (m : String) : String :=
   m.replace "." "/" ++ ".lean"
 
+def srcRoots : IO (List String) := do
+  let d ← IO.FS.realPath (← IO.currentDir)
+  let mut r := []
+  for s in ((← IO.getEnv "LEAN_SRC_PATH").getD "").splitOn ":" do
+    if s == "" || !(← System.FilePath.pathExists s) then continue
+    let c := (← IO.FS.realPath s).components
+    let t := c.drop d.components.length
+    if d.components.isPrefixOf c && !t.contains "packages" then r := r ++ [String.join (t.map (· ++ "/"))]
+  return r ++ [""]
+
+def modName (rs : List String) (p : String) : IO String := do
+  let p := p.replace "./" ""
+  let d := s!"{← IO.currentDir}/"
+  let p := if p.startsWith d then (p.drop d.length).toString else p
+  return modOf (p.drop (rs.foldl (fun n r => if p.startsWith r then max n r.length else n) 0)).toString
+
 def readSrc (p : String) : IO String := return (← IO.FS.readFile p).crlfToLf
 
 -- a source file of the project: its text (`f`), where its header ends (`h`), whether it is a `module`
--- (`k`), its imports (`im`) and their names without `Init` (`i`)
+-- (`k`), its path (`p`), its imports (`im`) and their names without `Init` (`i`)
 structure Src where
   m : String
+  p : String
   f : FileMap
   h : String.Pos.Raw
   k : Bool
@@ -715,18 +732,20 @@ def tables (env : Environment) (g : List Src) :
 
 def Src.b (x : Src) : String := String.Pos.Raw.extract x.f.source x.h x.f.source.rawEndPos
 
-partial def gather (m : String) : List String × List Src → IO (List String × List Src)
+def srcPath (g : List Src) (m : String) : String := (g.find? (·.m == m)).elim (modPath m) (·.p)
+
+partial def gather (rs : List String) (m : String) : List String × List Src → IO (List String × List Src)
   | (seen, g) => do
     if seen.contains m then return (seen, g)
-    let path := modPath m
+    let path := (← rs.findM? fun r => System.FilePath.pathExists ⟨r ++ modPath m⟩).getD "" ++ modPath m
     if !(← System.FilePath.pathExists path) then return (m :: seen, g)
     let c := Parser.mkInputContext (← readSrc path) path
     let (hdr, _, _) ← Parser.parseHeader c
     let im := headerToImports hdr
     let i := (im.toList.map (·.module.toString)).filter (· != "Init")
     let mut st := (m :: seen,
-      { m, f := c.fileMap, h := hdr.raw.getTailPos?.getD ⟨0⟩, k := !hdr.raw[0].isNone, im, i } :: g)
-    for x in i do st ← gather x st
+      { m, p := path, f := c.fileMap, h := hdr.raw.getTailPos?.getD ⟨0⟩, k := !hdr.raw[0].isNone, im, i } :: g)
+    for x in i do st ← gather rs x st
     return st
 
 -- sweeps over `g` until one adds nothing; the order a sweep finds modules in is the order of the splice
@@ -795,6 +814,7 @@ structure Opts where
   disk : Bool := false
   json : Bool := false
   files : List String := []
+  path : String → String := modPath
 
 def nat (k v : String) : Except String Nat :=
   match v.toNat? with
@@ -1208,14 +1228,14 @@ def C.on (c o : C) (env : Environment) (i : Nat) : IO C := do
   let (sn, tm) ← trail false c.lay c.ic { st with parserState.pos := c.at env i } (o.sn.take k) (o.tm.take k)
   return { c with sn, tm, b := c.at env 1 }
 
-def baseline (c : C) : IO Frontend.State := do
+def baseline (g : List Src) (c : C) : IO Frontend.State := do
   let some fin := c.sn.back? | throw <| IO.userError "empty baseline"
   if fin.commandState.messages.hasErrors then
     IO.eprintln "baseline does not elaborate -- every mutant would be reported `killed`:"
     for m in fin.commandState.messages.toList do
       if m.severity == .error then
         let l := locate c.lay (c.ic.fileMap.ofPosition m.pos)
-        IO.eprintln (← (l.elim m fun x => { m with fileName := modPath x.m, pos := x.p }).toString)
+        IO.eprintln (← (l.elim m fun x => { m with fileName := srcPath g x.m, pos := x.p }).toString)
     throw <| IO.userError "refusing to run: fix the baseline first"
   return fin
 
@@ -1241,7 +1261,7 @@ partial def fit (mk : List String → C) (g : List Src) (env : Environment) (c :
     let d := mk (topo g (c.lay.toList.map (·.m)))
     if d.lay.size == c.lay.size then
       return ← fit mk g env (← d.on c env ((c.lay.findIdx? (·.m == a)).getD 0))
-  return { c with n := (← baseline c).commands.size }
+  return { c with n := (← baseline g c).commands.size }
 
 -- an edit and the def it is in, none for an anonymous `instance`
 structure Site extends Edit where
@@ -1390,15 +1410,15 @@ def oneLine (s : String) : String := Id.run do
       w := ""
   return o ++ f w
 
-def W.js (w : W) : Json :=
+def W.js (f : String → String) (w : W) : Json :=
   if w.n.isNone && w.m.isNone then .null
-  else .mkObj [("name", toJson w.n), ("file", toJson (w.m.map modPath)), ("line", toJson w.l)]
+  else .mkObj [("name", toJson w.n), ("file", toJson (w.m.map f)), ("line", toJson w.l)]
 
-def row (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
+def row (f : String → String) (src : String) (lay : Array Lay) (s : Site) (v : V) : Json :=
   let a := locate lay s.p
   let b := locate lay s.q
-  let w := if v.k == .killed || v.k == .crashed then v.w.js else .null
-  .mkObj [("file", toJson (a.map (modPath ·.m))),
+  let w := if v.k == .killed || v.k == .crashed then v.w.js f else .null
+  .mkObj [("file", toJson (a.map (f ·.m))),
     ("line", toJson (a.map (·.p.line))), ("col", toJson (a.map (·.p.column))),
     ("endLine", toJson (b.map (·.p.line))), ("endCol", toJson (b.map (·.p.column))),
     ("def", toJson s.d), ("op", s.o),
@@ -1446,7 +1466,7 @@ partial def drain (r : IO.FS.Handle) (s : J) (pe : String) (now : Nat) : IO (J �
   if l.endsWith "\n" then drain r (s.add now l) "" now else return (s, l)
 
 def rend (o : Opts) (src : String) (lay : Array Lay) (s : Site) (v : V) : String :=
-  if o.json then (row src lay s v).compress
+  if o.json then (row o.path src lay s v).compress
   else if v.k == .survived then s!"{s.nm}  -> {oneLine s.r}  survived"
   else s!"{s.nm}  {oneLine s.r}  {v.k.str}  {v.w.str}"
 
@@ -1644,7 +1664,7 @@ def buildAll (g : G) (ord : List String) (l : Option Nat) : IO (Option (String �
 -- the appended declaration makes the first full build rebuild the importers too, which gives the
 -- time limit of a mutant a real rebuild to start from
 unsafe def runDisk (o : Opts) (t : String) (ord : List String) : IO Unit := do
-  let path := modPath t
+  let path := o.path t
   let raw ← IO.FS.readFile path
   let orig := raw.crlfToLf
   let g : G := { mu := ← Std.BaseMutex.new, k := ← IO.mkRef none }
@@ -1702,10 +1722,12 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
   for t in o.ops ++ o.noOps do
     if !opTags.contains t then
       throw <| IO.userError s!"unknown op {t}; known: {String.intercalate "," opTags}"
-  let seeds := files.map modOf
+  let sr ← srcRoots
+  let seeds ← files.mapM (modName sr)
   let t := seeds.head!
-  let (_, g) ← seeds.foldlM (fun st m => gather m st)
+  let (_, g) ← seeds.foldlM (fun st m => gather sr m st)
     (([], []) : List String × List Src)
+  let o := { o with path := srcPath g }
   if o.disk then
     let inSet := (reachT g t ++ seeds).foldl (fun a m => if a.contains m then a else a ++ [m]) []
     runDisk o t (killerOrd g t inSet (seeds.drop 1))
@@ -1766,7 +1788,7 @@ unsafe def run (o : Opts) (jf : Option String) : IO Unit := do
     gs := gs.push cs
   let baseMs := (← IO.monoMsNow) - t0
   let some h := gs[0]?.bind (·[0]?) | throw <| IO.userError "empty baseline"
-  let fin ← baseline h
+  let fin ← baseline si h
   -- the environment where the target ends: what is a namespace in it must not depend on a killer
   let et := (((h.ix 1).bind (h.sn[·]?)).getD fin).commandState.env
   let rcs ← resolvers h.src et h.sn fin.commands h.lay

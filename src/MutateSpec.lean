@@ -338,6 +338,22 @@ def modOf (p : String) : String :=
 def modPath (m : String) : String :=
   m.replace "." "/" ++ ".lean"
 
+def srcRoots : IO (List String) := do
+  let d ← IO.FS.realPath (← IO.currentDir)
+  let mut r := []
+  for s in ((← IO.getEnv "LEAN_SRC_PATH").getD "").splitOn ":" do
+    if s == "" || !(← System.FilePath.pathExists s) then continue
+    let c := (← IO.FS.realPath s).components
+    let t := c.drop d.components.length
+    if d.components.isPrefixOf c && !t.contains "packages" then r := r ++ [String.join (t.map (· ++ "/"))]
+  return r ++ [""]
+
+def modName (rs : List String) (p : String) : IO String := do
+  let p := p.replace "./" ""
+  let d := s!"{← IO.currentDir}/"
+  let p := if p.startsWith d then (p.drop d.length).toString else p
+  return modOf (p.drop (rs.foldl (fun n r => if p.startsWith r then max n r.length else n) 0)).toString
+
 def readSrc (p : String) : IO String := return (← IO.FS.readFile p).crlfToLf
 
 def splitPats (s : String) : List String := (s.splitOn ",").filter (· != "")
@@ -656,7 +672,7 @@ partial def trail (ic : Parser.InputContext) (st : Frontend.State) (sn : Array F
 unsafe def load (f : String) : IO B := do
   Lean.enableInitializersExecution
   initSearchPath (← findSysroot)
-  let m := modOf f
+  let m ← modName (← srcRoots) f
   let ic := Parser.mkInputContext (← readSrc f) f
   let (hdr, mpst, ms) ← Parser.parseHeader ic
   let n := (m.splitOn ".").foldl (fun n s => if s == "" then n else .str n s) .anonymous
