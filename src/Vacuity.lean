@@ -306,7 +306,7 @@ def emit (j : Bool) (g k : String) (n m : Name) (ms : Nat) (l : String) (b a h w
   unless j do return ← out l
   let p := (← findDeclarationRanges? n).map (·.range.pos.line)
   -- HACK: a command's own `IO.getStdout` is a buffer that ends up in a message
-  out (Json.mkObj [("file", toJson (← src m)), ("line", toJson p), ("def", toJson n.toString),
+  out (Json.mkObj [("file", toJson (← src m)), ("line", toJson p), ("def", toJson (privateToUserName n).toString),
     ("kind", toJson g), ("tier", toJson k), ("by", b), ("axioms", a), ("hyps", h), ("reasons", w), ("ms", toJson ms)]).compress so
 
 partial def spl {α} (hs : List (Expr × Nat)) (vs acc : Array Expr) (k : Array Expr → Array Expr → MetaM α) : MetaM α := do
@@ -337,6 +337,7 @@ def check (r : R) (k : String) (n m : Name) (xs hs : Array Expr) (ls : List Name
     MetaM R := spl (hs.toList.map (·, dS)) xs #[] fun xs hs => check0 r k n m xs hs ls hb
 where check0 (r : R) (k : String) (n m : Name) (xs hs : Array Expr) (ls : List Name) (hb : Nat) : MetaM R := do
   let mut r := { r with sc := r.sc + 1 }
+  let u := privateToUserName n
   let t0 ← IO.monoMsNow
   let mut ar := #[]
   if hs.size > 1 then
@@ -355,7 +356,7 @@ where check0 (r : R) (k : String) (n m : Name) (xs hs : Array Expr) (ls : List N
       if let some (t, a) := v then
         let ms := (← IO.monoMsNow) - t0
         let x ← pp h
-        let l := s!"HIT {k} {n} [{m}] by {t}{axn a} {ms} ms: #{i + 1} {x} (alone)"
+        let l := s!"HIT {k} {u} [{m}] by {t}{axn a} {ms} ms: #{i + 1} {x} (alone)"
         emit r.j "HIT" k n m ms l t (toJson a) (.arr #[hj (i + 1) x true])
         return { r with hit := r.hit.push l, hn := r.hn.insert n }
   let v ← prove xs hs ls hb
@@ -363,7 +364,7 @@ where check0 (r : R) (k : String) (n m : Name) (xs hs : Array Expr) (ls : List N
   match v with
   | (some (t, ks, a), _, rj) =>
     let hs ← ks.mapM fun i => do return (i + 1, ← pp hs[i]!)
-    let l := s!"HIT {k} {n} [{m}] by {t}{axn a} {ms} ms: " ++ "; ".intercalate (hs.toList.map fun (i, h) => s!"#{i} {h}") ++
+    let l := s!"HIT {k} {u} [{m}] by {t}{axn a} {ms} ms: " ++ "; ".intercalate (hs.toList.map fun (i, h) => s!"#{i} {h}") ++
       (if rj.isEmpty then "" else s!" (full set rejected: {rs rj})")
     emit r.j "HIT" k n m ms l t (toJson a) (.arr (hs.map fun (i, h) => hj i h false))
       (if rj.isEmpty then .null else .arr (rsj rj))
@@ -371,13 +372,13 @@ where check0 (r : R) (k : String) (n m : Name) (xs hs : Array Expr) (ls : List N
   | (none, o, rj) =>
     if !rj.isEmpty || !ar.isEmpty then
       let l := "; ".intercalate ((rj.map fun x => rs #[x]) ++ ar.map fun x => s!"#{x.1} {x.2.1} alone: {rs x.2.2}").toList
-      emit r.j "REJECT" k n m ms s!"REJECT {k} {n} [{m}] {ms} ms: {l}"
+      emit r.j "REJECT" k n m ms s!"REJECT {k} {u} [{m}] {ms} ms: {l}"
         (w := .arr (rsj rj ++ ar.flatMap fun x => rsj x.2.2 [("i", x.1), ("text", x.2.1)]))
       return { r with rj := r.rj + 1 }
     if o then
-      emit r.j "TIMEOUT" k n m ms s!"TIMEOUT {k} {n} {ms} ms"
+      emit r.j "TIMEOUT" k n m ms s!"TIMEOUT {k} {u} {ms} ms"
       return { r with to := r.to + 1 }
-    emit r.j "MISS" k n m ms s!"MISS {k} {n} {ms} ms"
+    emit r.j "MISS" k n m ms s!"MISS {k} {u} {ms} ms"
     return r
 
 def tierA (ps : List Name) (ts : Array Expr) (r : R) (n m : Name) (ci : ConstantInfo) : MetaM R := do
@@ -736,20 +737,18 @@ def tierU (ps : List Name) (r : R) (n m : Name) (ci : ConstantInfo) : MetaM R :=
           r ← check r s!"U#{i + 1}" n m (ys ++ gs) ((← hg.mapM inferType).push b) ci.levelParams hbB
           xd.set #[]
           if r.hit.size > k then
-            out s!"INST U#{i + 1} {n}: {← pp e}"
+            out s!"INST U#{i + 1} {privateToUserName n}: {← pp e}"
             return r
         return r
       if r.hn.contains n then return r
     return r
 
-def internal (n : Name) : Bool :=
-  n.isInternalDetail || n.components.any fun c =>
-    let s := c.toString
-    s.startsWith "_" || s.startsWith "eq_" || s.startsWith "match_" || s.startsWith "proof_"
+def internal (e : Environment) (n : Name) : Bool :=
+  (declFromEqLikeName e n).isSome || (privateToUserName n).components.any (·.isInternalDetail)
 
 def safe (r : R) (n : Name) (x : MetaM R) : MetaM R :=
   tryCatchRuntimeEx (withCurrHeartbeats <| withTheReader Core.Context (fun c => { c with maxHeartbeats := 0 }) x) fun ex => do
-    out s!"ERROR {n}: {((← ex.toMessageData.toString).replace "\n" " ").take 200}"
+    out s!"ERROR {privateToUserName n}: {((← ex.toMessageData.toString).replace "\n" " ").take 200}"
     return r.skip "error"
 
 def scan (ps : List Name) (w j : Bool) : MetaM R := do
@@ -761,7 +760,7 @@ def scan (ps : List Name) (w j : Bool) : MetaM R := do
     let m := e.header.moduleNames[i]!
     unless inScope ps m do continue
     for n in e.header.moduleData[i]!.constNames do
-      if internal n then continue
+      if internal e n then continue
       if !ns.isEmpty && !ns.contains n then continue
       let some ci := e.find? n | continue
       cs := cs.push (n, m, ci)
@@ -788,7 +787,7 @@ def hbS : Nat := 4000
 def nS : Nat := 96
 
 def aux (e : Environment) (n : Name) : Bool :=
-  internal n || isAuxRecursor e n || isNoConfusion e n || e.isProjectionFn n ||
+  internal e n || isAuxRecursor e n || isNoConfusion e n || e.isProjectionFn n ||
     [`congr_simp, `brecOn, `binductionOn, `below].any (n.getString! == ·.toString)
 
 def disch (t : Expr) : MetaM Bool :=
@@ -959,20 +958,21 @@ def witness (ps : List Name) : MetaM Unit := do
     let some k := nd[n]? | continue
     if wd.contains n then nw := nw + 1; continue
     let l := if us.contains n then "used" else "leaf"
+    let u := privateToUserName n
     let v ← tryCatchRuntimeEx (withCurrHeartbeats do
         if let some f ← tryCatchRuntimeEx (synth vs fs ci k) fun _ => pure none then
-          out s!"SAT {l} {n} [{m}] via {f.toList}"
+          out s!"SAT {l} {u} [{m}] via {f.toList.map privateToUserName}"
           return 1
         if let some w ← tryCatchRuntimeEx (plaus ci k) fun _ => pure none then
-          out s!"SAT {l} {n} [{m}] by test:{w}"
+          out s!"SAT {l} {u} [{m}] by test:{w}"
           return 1
         let hs ← forallTelescope ci.type fun xs _ => do
           let (_, hs) ← part (xs.extract 0 k)
           hs.mapM fun h => do pp (← inferType h)
-        out s!"NOWITNESS {l} {n} [{m}]: {"; ".intercalate hs.toList}"
+        out s!"NOWITNESS {l} {u} [{m}]: {"; ".intercalate hs.toList}"
         return 0)
       fun ex => do
-        out s!"NOWITNESS {l} {n} [{m}]: error {msg (← ex.toMessageData.toString)}"
+        out s!"NOWITNESS {l} {u} [{m}]: error {msg (← ex.toMessageData.toString)}"
         return 0
     if v == 1 then nsat := nsat + 1 else nun := nun + 1
   out s!"WITNESS {ps}: {nd.size} theorems with hypotheses, {nw} applied to a closed instance, {nsat} synthesized, {nun} without witness, {fs.size} closed facts, {vs.size} closed values"
