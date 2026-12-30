@@ -37,8 +37,10 @@ def grd : T := fun m => do
     return []
 def omg : T := fun m => do tac (← `(tactic| omega)) m
 def smp : T := fun m => do (← tac (← `(tactic| simp_all)) m).flatMapM omg
-def dcd : T := fun m => do tac (← `(tactic| decide)) m
-def rf : T := fun m => do m.refl; return []
+-- smart unfolding walks an unfolded body as a tree and checks no heartbeats: a tactic that evaluates runs without it
+def ev (t : T) : T := fun m => withOptions (smartUnfolding.set · false) (t m)
+def dcd : T := ev fun m => do tac (← `(tactic| decide)) m
+def rf : T := ev fun m => do m.refl; return []
 
 def alt (ts : List T) : T := fun m => do
   for t in ts do
