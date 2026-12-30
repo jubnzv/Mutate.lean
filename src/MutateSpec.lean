@@ -863,7 +863,7 @@ unsafe def work (o : Opts) (q : Q) (jn : Option (IO.FS.Handle × J)) : IO (Nat �
   let b ← load f
   let ms := (← IO.monoMsNow) - t0
   let old := jn.any (·.2.z != 0)
-  let all ← b.sites o (q.o == 0 && q.a.isNone && !old || q.c)
+  let all ← b.sites o (q.a.isNone && !old || q.c)
   let m := all.size
   let ps := if q.c then #[] else (pick o (q.a.getD (q.o + m))).filterMap fun i => if q.o ≤ i then all[i - q.o]? else none
   let z ← if old then pure (jn.elim 0 (·.2.z)) else IO.monoMsNow
