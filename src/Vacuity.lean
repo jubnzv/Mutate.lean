@@ -96,6 +96,15 @@ def skipped (ps : List Name) (m : Name) : CoreM Bool :=
 
 def inScope (ps : List Name) (m : Name) : Bool := ps.any (·.isPrefixOf m)
 
+def sco (ps : List Name) : CoreM (List Name) := do
+  let e ← getEnv
+  let ns := ps.filter fun p => !e.header.moduleNames.any (p.isPrefixOf ·)
+  if let some p := ns.find? (!e.contains ·) then throwError "no imported module starts with {p}"
+  if ns.length == ps.length then throwError "no module prefix, only declaration names: {ns}"
+  for n in ns do
+    unless (← modOf n).any (inScope ps) do throwError "{n} is in none of the modules of the scope"
+  return ns
+
 partial def u8 : Expr → Nat
   | e@(.app f a) => if e.isAppOfArity ``OfNat.ofNat 3 && (e.getArg! 0).isConstOf ``UInt8 then 1 else u8 f + u8 a
   | .lam _ t b _ | .forallE _ t b _ => u8 t + u8 b
@@ -754,7 +763,7 @@ def safe (r : R) (n : Name) (x : MetaM R) : MetaM R :=
 def scan (ps : List Name) (w j : Bool) : MetaM R := do
   let e ← getEnv
   let ts ← (← labelled `vacuity_pre).mapM fun n => whnfR (mkConst n)
-  let ns := ps.filter fun p => !e.header.moduleNames.any (p.isPrefixOf ·) && e.contains p
+  let ns ← sco ps
   let mut cs : Array (Name × Name × ConstantInfo) := #[]
   for i in [0:e.header.moduleNames.size] do
     let m := e.header.moduleNames[i]!
@@ -915,6 +924,7 @@ def synth (vs : Array (Name × Expr)) (fs : Array (Name × Name)) (ci : Constant
     dfs vs ms fs (← IO.mkRef nS) hs.toList #[] #[]
 
 def witness (ps : List Name) : MetaM Unit := do
+  discard <| sco ps
   let e ← getEnv
   let mut cs : Array (Name × Name × ConstantInfo) := #[]
   for i in [0:e.header.moduleNames.size] do

@@ -12,7 +12,7 @@ For example, every declaration of the modules below `Foo.Spec`:
 lake env lean --run /path/to/Vacuity.lean Foo Foo.Spec
 ```
 - **modules**: one argument, separated by spaces. Only the modules they import are visible.
-- **scope**: a module prefix. Every declaration in a matching module is checked, and only definitions from matching modules are unfolded. Names of declarations next to the prefixes limit the scan to these declarations, for cheap rechecks. A scope that matches nothing is no error: check that the `SCAN` line does not say `0 decls`.
+- **scope**: a module prefix. Every declaration in a matching module is checked, and only definitions from matching modules are unfolded. Names of declarations next to the prefixes limit the scan to these declarations, for cheap rechecks. Nothing is scanned and the exit code is 1 if a prefix matches no imported module, if there is no prefix at all, or if a named declaration is in none of the matching modules.
 - **raw**: tiers [B and C](#what-is-checked) check the hypotheses only as written, with nothing unfolded.
 - **witness**: looks for instances of the hypotheses instead, see [Witnesses](#witnesses).
 - **--json**: verdicts as JSON on stdout, see [JSON](#json). Not with `witness`.
