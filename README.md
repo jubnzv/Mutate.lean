@@ -2,8 +2,8 @@
 Sanity.lean is a set of tools and agent skills that help write better Lean4 specifications and find bugs in them.
 
 ### Use cases
-1. **Feedback for LLMs writing proofs** – a cheap deterministic gate that forces the model to cover all the structural properties.
-2. **Finding bugs** – surviving mutants show what the proofs don't cover. Those gaps often hide completeness bugs in the spec, and sometimes bugs in the implementation it models.
+1. **Feedback for LLMs writing proofs** – cheap deterministic gates name what the theorems leave open, and a skill closes those findings.
+2. **Finding bugs** – the tools and the audit skills show what the proofs don't cover. Those gaps often hide completeness bugs in the spec, and sometimes bugs in the implementation it models.
 
 ## Contents
 
