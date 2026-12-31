@@ -22,7 +22,7 @@ One line per mutant, `  <theorem>  <line>:<col>  <old> -> <new>  <verdict>  <why
   t  1:26  a ≤ b -> True  refuted  a := 1, b := 0, c := 0
 ```
 - **survived**: the stronger statement is proved, with no error and no `sorry`. This is the finding. When the original proof fails on it, `omega`, `decide`, `simp_all` and `grind` are tried once each under a small heartbeat limit, and the last column names the one that proved it.
-- **refuted**: the proof fails and the mutant is false. The last column is a counterexample, `a := 5, l := []`, checked by the kernel. `decide` instead of values means that the whole statement was decided at once. The original theorem is tight here.
+- **refuted**: the proof fails and the mutant is false. The last column is a counterexample, `a := 5, l := []`, checked by the kernel. `decide` instead of values means that the whole statement was decided at once. The theorem cannot be strengthened in this one way. A stronger statement that no operator writes can still hold: every mutant of `(h : a ≤ b) : a ≤ max b c` is refuted, and `a ≤ b` is true.
 - **killed**: the proof fails, and nothing else is known. The mutant can still be true: a proof that names a changed hypothesis breaks even if a small repair would do. The last column is `<Module>:<line>`, the first error of the replayed proof in the original file.
 - **stillborn**: the mutated statement does not elaborate, such as `l[i]` without the hypothesis `i < l.length`, or a variable in it changed its type. The last column is the place, as for `killed`. Skip.
 - **crashed**: the mutant ran for more than 10 times the baseline of its command plus 30 s, or took down the process. The last column is `?`.
